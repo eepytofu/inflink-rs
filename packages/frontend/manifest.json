@@ -17,7 +17,7 @@
 		]
 	},
 	"hijacks": {
-		">=3.1.21": {
+		">=3.1.21 <3.1.44": {
 			"orpheus://orpheus/pub/hybrid/vendors~app~subApp.chunk": [
 				{
 					"type": "regex",
@@ -25,13 +25,15 @@
 					"from": "(setSMTCEnable\\s*\\([^)]*\\)\\s*\\{)",
 					"to": "$1 /* This method has been patched by InfLink-rs to disable native SMTC. */ return Promise.resolve();"
 				}
-			],
+			]
+		},
+		">=3.1.21": {
 			"orpheus://orpheus/pub/hybrid/app.chunk": [
 				{
-					"type": "regex",
+					"type": "replace",
 					"id": "inflink-disable-native-smtc-new",
-					"from": "(setSMTCEnable\\s*\\([^)]*\\)\\s*\\{)",
-					"to": "$1 /* This method has been patched by InfLink-rs to disable native SMTC. */ return Promise.resolve();"
+					"from": "setSMTCEnable(e){",
+					"to": "setSMTCEnable(e){/* This method has been patched by InfLink-rs to disable native SMTC. */return Promise.resolve();"
 				}
 			]
 		}
