@@ -1,8 +1,7 @@
 //! Discord 本地 IPC 的传输层: 小端的操作码和长度, 后面跟一段 JSON
 //!
-//! 自己管这条管道是为了能读到 Discord 的回复。`discord-rich-presence` 的
-//! `set_activity` 只写不读, 于是既看不到卡片被拒绝, 回复也会在管道里越积越多。
-//! 这里的读取从不阻塞: 先问管道里有多少字节, 有多少读多少。
+//! Manages raw `discord-ipc-0..9` named pipes directly so we can drain Discord's replies,
+//! broadcast across multiple clients, and cancel stalled handshakes without leaking threads.
 
 use std::{
     fs::{
@@ -15,6 +14,7 @@ use std::{
         Write,
     },
     os::windows::io::AsRawHandle,
+    sync::mpsc,
     thread,
     time::{
         Duration,
@@ -28,7 +28,10 @@ use serde_json::{
 };
 use windows::Win32::{
     Foundation::HANDLE,
-    System::Pipes::PeekNamedPipe,
+    System::{
+        IO::CancelIoEx,
+        Pipes::PeekNamedPipe,
+    },
 };
 
 pub const OP_HANDSHAKE: u32 = 0;
@@ -39,9 +42,6 @@ pub const OP_PONG: u32 = 4;
 
 const HEADER_LEN: usize = 8;
 const MAX_FRAME: usize = 1024 * 1024;
-// 内存吃紧的 Discord 可能要好几秒才回 READY, 给得太短会永远连不上
-const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
-const HANDSHAKE_POLL: Duration = Duration::from_millis(20);
 
 pub trait Transport {
     fn write_frame(&mut self, op: u32, payload: &Value) -> io::Result<()>;
@@ -49,9 +49,31 @@ pub trait Transport {
     fn read_frames(&mut self) -> io::Result<Vec<(u32, Value)>>;
 }
 
+pub struct ConnectedPipe<T: Transport> {
+    pub pipe_id: u8,
+    pub user_id: String,
+    pub transport: T,
+}
+
+pub enum HandshakeProgress<H, T: Transport> {
+    Ready(ConnectedPipe<T>),
+    Waiting(H),
+    Failed(io::Error),
+}
+
+pub trait PendingHandshake: Sized {
+    type Transport: Transport;
+
+    fn pipe_id(&self) -> u8;
+    fn age(&self, now: Instant) -> Duration;
+    fn poll(self, patience: Duration) -> HandshakeProgress<Self, Self::Transport>;
+}
+
 pub trait Connector {
     type Transport: Transport;
-    fn connect(&mut self, client_id: &str) -> io::Result<Self::Transport>;
+    type Handshake: PendingHandshake<Transport = Self::Transport>;
+
+    fn start_handshake(&mut self, pipe_id: u8, client_id: &str) -> io::Result<Self::Handshake>;
 }
 
 fn encode(op: u32, payload: &Value) -> Vec<u8> {
@@ -93,6 +115,49 @@ fn take_frames(incoming: &mut Vec<u8>) -> io::Result<Vec<(u32, Value)>> {
 
     incoming.drain(..consumed);
     Ok(frames)
+}
+
+fn read_frame_blocking(pipe: &mut File) -> io::Result<(u32, Value)> {
+    let mut header = [0u8; HEADER_LEN];
+    pipe.read_exact(&mut header)?;
+    let op = le_u32(&header);
+    let len = le_u32(&header[4..]) as usize;
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Discord IPC 帧长度异常: {len}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    pipe.read_exact(&mut body)?;
+    Ok((op, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+}
+
+fn await_ready(pipe: &mut File) -> io::Result<String> {
+    loop {
+        match read_frame_blocking(pipe)? {
+            (OP_CLOSE, payload) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("Discord 拒绝了握手: {payload}"),
+                ));
+            }
+            (OP_PING, payload) => {
+                pipe.write_all(&encode(OP_PONG, &payload))?;
+            }
+            (_, payload) if payload.get("evt").and_then(Value::as_str) == Some("READY") => {
+                let user_id = payload
+                    .pointer("/data/user/id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "READY missing data.user.id")
+                    })?;
+                return Ok(user_id.to_owned());
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct PipeTransport {
@@ -147,61 +212,143 @@ impl Transport for PipeTransport {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct PipeConnector;
+/// Off-loop handshake awaiting Discord's READY frame; cancels blocking reads on drop.
+pub struct PipeHandshake {
+    pipe: Option<File>,
+    answer: mpsc::Receiver<io::Result<String>>,
+    #[cfg(test)]
+    worker: Option<thread::JoinHandle<()>>,
+    started: Instant,
+    pipe_id: u8,
+}
 
-impl PipeConnector {
-    fn handshake(pipe: File, client_id: &str) -> io::Result<PipeTransport> {
-        let mut transport = PipeTransport {
-            pipe,
-            incoming: Vec::new(),
-        };
-        transport.write_frame(OP_HANDSHAKE, &json!({ "v": 1, "client_id": client_id }))?;
+impl PipeHandshake {
+    fn start(pipe: File, pipe_id: u8, client_id: &str) -> io::Result<Self> {
+        let client_id = client_id.to_owned();
+        let mut reader = pipe.try_clone()?;
+        let (tx, answer) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let hello = json!({ "v": 1, "client_id": client_id });
+            let result = reader
+                .write_all(&encode(OP_HANDSHAKE, &hello))
+                .and_then(|()| await_ready(&mut reader));
+            let _ = tx.send(result);
+        });
+        #[cfg(not(test))]
+        drop(worker);
 
-        let started = Instant::now();
-        loop {
-            for (op, payload) in transport.read_frames()? {
-                if op == OP_CLOSE {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        format!("Discord 拒绝了握手: {payload}"),
-                    ));
-                }
-                if payload.get("evt").and_then(Value::as_str) == Some("READY") {
-                    return Ok(transport);
-                }
-            }
-            if started.elapsed() > HANDSHAKE_DEADLINE {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Discord 接受了连接但没有回复 READY",
-                ));
-            }
-            thread::sleep(HANDSHAKE_POLL);
+        Ok(Self {
+            pipe: Some(pipe),
+            answer,
+            #[cfg(test)]
+            worker: Some(worker),
+            started: Instant::now(),
+            pipe_id,
+        })
+    }
+}
+
+impl PendingHandshake for PipeHandshake {
+    type Transport = PipeTransport;
+
+    fn pipe_id(&self) -> u8 {
+        self.pipe_id
+    }
+
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    fn poll(mut self, patience: Duration) -> HandshakeProgress<Self, PipeTransport> {
+        match self.answer.recv_timeout(patience) {
+            Ok(Ok(user_id)) => self.pipe.take().map_or_else(
+                || HandshakeProgress::Failed(io::Error::other("handshake handle already taken")),
+                |pipe| {
+                    HandshakeProgress::Ready(ConnectedPipe {
+                        pipe_id: self.pipe_id,
+                        user_id,
+                        transport: PipeTransport {
+                            pipe,
+                            incoming: Vec::new(),
+                        },
+                    })
+                },
+            ),
+            Ok(Err(e)) => HandshakeProgress::Failed(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => HandshakeProgress::Waiting(self),
+            Err(mpsc::RecvTimeoutError::Disconnected) => HandshakeProgress::Failed(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Discord handshake thread exited unexpectedly",
+            )),
         }
     }
 }
 
+impl Drop for PipeHandshake {
+    fn drop(&mut self) {
+        if let Some(pipe) = &self.pipe {
+            // Cancel the cloned handle's blocking read so abandoned handshakes never leak threads.
+            //
+            // Safety: `pipe` is still alive during `drop` and `CancelIoEx` accepts a null
+            // OVERLAPPED.
+            let _ = unsafe { CancelIoEx(HANDLE(pipe.as_raw_handle()), None) };
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PipeConnector;
+
 impl Connector for PipeConnector {
     type Transport = PipeTransport;
+    type Handshake = PipeHandshake;
 
-    fn connect(&mut self, client_id: &str) -> io::Result<PipeTransport> {
-        for i in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{i}");
-            if let Ok(pipe) = OpenOptions::new().read(true).write(true).open(path) {
-                return Self::handshake(pipe, client_id);
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "找不到 Discord IPC 管道",
-        ))
+    fn start_handshake(&mut self, pipe_id: u8, client_id: &str) -> io::Result<PipeHandshake> {
+        let path = format!(r"\\.\pipe\discord-ipc-{pipe_id}");
+        let pipe = OpenOptions::new().read(true).write(true).open(path)?;
+        PipeHandshake::start(pipe, pipe_id, client_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::io::FromRawHandle;
+
+    use windows::{
+        Win32::{
+            Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+            System::Pipes::{
+                CreateNamedPipeW,
+                PIPE_TYPE_BYTE,
+                PIPE_WAIT,
+            },
+        },
+        core::PCWSTR,
+    };
+
     use super::*;
+
+    fn serve_pipe(name: &str) -> (String, File) {
+        let path = format!(r"\\.\pipe\inflink-ipc-test-{name}-{}", std::process::id());
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // Safety: `wide` is null-terminated and lives across the call
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(!handle.is_invalid(), "CreateNamedPipeW failed");
+        // Safety: `handle` is a newly created valid named-pipe handle
+        let server = unsafe { File::from_raw_handle(handle.0) };
+        (path, server)
+    }
 
     #[test]
     fn frames_carry_a_little_endian_header() {
@@ -215,14 +362,14 @@ mod tests {
     fn a_split_frame_waits_for_the_rest() {
         let encoded = encode(OP_FRAME, &json!({"evt": "READY"}));
         let mut incoming = encoded[..10].to_vec();
-        assert!(take_frames(&mut incoming).unwrap().is_empty());
+        assert_eq!(take_frames(&mut incoming).unwrap(), Vec::new());
 
         incoming.extend_from_slice(&encoded[10..]);
         assert_eq!(
             take_frames(&mut incoming).unwrap(),
             vec![(OP_FRAME, json!({"evt": "READY"}))]
         );
-        assert!(incoming.is_empty());
+        assert_eq!(incoming, Vec::<u8>::new());
     }
 
     #[test]
@@ -241,5 +388,74 @@ mod tests {
         let mut incoming = OP_FRAME.to_le_bytes().to_vec();
         incoming.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(take_frames(&mut incoming).is_err());
+    }
+
+    #[test]
+    fn an_abandoned_handshake_frees_its_thread() {
+        let (path, _server) = serve_pipe("silent");
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let handshake = PipeHandshake::start(pipe, 1, "1").unwrap();
+        let HandshakeProgress::Waiting(mut handshake) = handshake.poll(Duration::from_millis(50))
+        else {
+            panic!("silent pipe must stay waiting");
+        };
+        let worker = handshake.worker.take().unwrap();
+        drop(handshake);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            worker.is_finished(),
+            "CancelIoEx did not unwind handshake thread"
+        );
+    }
+
+    #[test]
+    fn a_slow_ready_and_pre_ready_ping_both_work() {
+        let (path, mut server) = serve_pipe("slow-ping");
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let handshake = PipeHandshake::start(pipe, 2, "1").unwrap();
+        let HandshakeProgress::Waiting(handshake) = handshake.poll(Duration::from_millis(50))
+        else {
+            panic!("server has not sent READY yet");
+        };
+
+        let (op, hello) = read_frame_blocking(&mut server).unwrap();
+        assert_eq!(op, OP_HANDSHAKE);
+        assert_eq!(hello["client_id"], "1");
+
+        server
+            .write_all(&encode(OP_PING, &json!({ "n": 9 })))
+            .unwrap();
+        server
+            .write_all(&encode(
+                OP_FRAME,
+                &json!({
+                    "cmd": "DISPATCH",
+                    "evt": "READY",
+                    "data": { "user": { "id": "42", "username": "alice", "global_name": "Alice" } }
+                }),
+            ))
+            .unwrap();
+
+        let HandshakeProgress::Ready(connected) = handshake.poll(Duration::from_secs(2)) else {
+            panic!("expected READY connection");
+        };
+        assert_eq!(connected.pipe_id, 2);
+        assert_eq!(connected.user_id, "42");
+
+        let (pong_op, pong_body) = read_frame_blocking(&mut server).unwrap();
+        assert_eq!(pong_op, OP_PONG);
+        assert_eq!(pong_body, json!({ "n": 9 }));
     }
 }

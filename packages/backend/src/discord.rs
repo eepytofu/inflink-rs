@@ -1,5 +1,9 @@
 use std::{
-    collections::VecDeque,
+    collections::{
+        BTreeMap,
+        VecDeque,
+    },
+    io,
     sync::{
         LazyLock,
         Mutex,
@@ -36,11 +40,14 @@ use tracing::{
 
 use crate::{
     discord_ipc::{
+        ConnectedPipe,
         Connector,
+        HandshakeProgress,
         OP_CLOSE,
         OP_FRAME,
         OP_PING,
         OP_PONG,
+        PendingHandshake,
         PipeConnector,
         Transport,
     },
@@ -81,9 +88,16 @@ const FIELD_MIN_CHARS: usize = 2;
 // 例行上报的进度和按锚点推算的位置相差超过这个值, 才认为播放位置真的变了。
 // 用户主动跳转不受它限制
 const DRIFT_TOLERANCE_MS: f64 = 1500.0;
+const PIPE_COUNT: u8 = 10;
 const TRACK_SETTLE: Duration = Duration::from_millis(100);
 const PAUSE_SETTLE: Duration = Duration::from_millis(800);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const RESCAN_INTERVAL: Duration = Duration::from_secs(15);
+const QUICK_HANDSHAKE: Duration = Duration::from_millis(300);
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(30);
+const HANDSHAKE_RECHECK: Duration = Duration::from_secs(1);
+const PIPE_BACKOFF_SECS: [u64; 3] = [15, 30, 60];
+const DUPLICATE_RECHECK: Duration = Duration::from_secs(60);
 const REPLY_DEADLINE: Duration = Duration::from_secs(10);
 // 没有事情要做时也要定期醒来, 读走 Discord 的回复和心跳
 const IDLE_TICK: Duration = Duration::from_secs(1);
@@ -501,9 +515,134 @@ struct Awaiting {
     desired: Desired,
 }
 
+/// A single connected Discord client (deduplicated to one active pipe per account).
+struct Client<T: Transport> {
+    pipe_id: u8,
+    user_id: String,
+    transport: T,
+    // 这条连接上 Discord 现在拿着什么。`None` 表示不确定 (更新被拒绝之后)
+    last_written: Option<Desired>,
+    // 被 Discord 拒绝的那张卡片, 内容不变就不再重发
+    rejected: Option<Desired>,
+    policy: SendPolicy,
+    awaiting: VecDeque<Awaiting>,
+}
+
+impl<T: Transport> Client<T> {
+    fn new(connected: ConnectedPipe<T>) -> Self {
+        Self {
+            pipe_id: connected.pipe_id,
+            user_id: connected.user_id,
+            transport: connected.transport,
+            // 新连接上还没有设置过任何 Activity
+            last_written: Some(Desired::Clear),
+            rejected: None,
+            policy: SendPolicy::default(),
+            awaiting: VecDeque::new(),
+        }
+    }
+
+    fn handle_reply(&mut self, payload: &Value, now: Instant) {
+        let Some(nonce) = payload.get("nonce").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(index) = self.awaiting.iter().position(|a| a.nonce == nonce) else {
+            return;
+        };
+        let Some(sent) = self.awaiting.remove(index) else {
+            return;
+        };
+        let waited_ms = now.saturating_duration_since(sent.at).as_millis();
+
+        if payload.get("evt").and_then(Value::as_str) == Some("ERROR") {
+            let code = payload.pointer("/data/code").and_then(Value::as_i64);
+            let message = payload
+                .pointer("/data/message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            warn!(
+                pipe_id = self.pipe_id,
+                seq = ?sent.seq,
+                stage = "rpc_rejected",
+                ?code,
+                message,
+                waited_ms,
+                "Discord 拒绝了 Activity 更新"
+            );
+            // Discord 还拿着之前的卡片, 但那是哪一张已经说不准了
+            if self.last_written.as_ref() == Some(&sent.desired) {
+                self.last_written = None;
+            }
+            self.rejected = Some(sent.desired);
+        } else {
+            debug!(
+                pipe_id = self.pipe_id,
+                seq = ?sent.seq,
+                stage = "rpc_ack",
+                waited_ms,
+                "Discord 已接受 Activity 更新"
+            );
+        }
+    }
+
+    /// Drains replies and pings for this connection; returns `false` when the pipe closed.
+    fn drain_replies(&mut self, now: Instant) -> bool {
+        let frames = match self.transport.read_frames() {
+            Ok(frames) => frames,
+            Err(e) => {
+                warn!(
+                    pipe_id = self.pipe_id,
+                    "读取 Discord IPC 失败: {e}, 尝试重连"
+                );
+                return false;
+            }
+        };
+
+        for (op, payload) in frames {
+            match op {
+                OP_PING => {
+                    let _ = self.transport.write_frame(OP_PONG, &payload);
+                }
+                OP_CLOSE => {
+                    warn!(pipe_id = self.pipe_id, %payload, "Discord 关闭了 IPC 连接");
+                    return false;
+                }
+                OP_FRAME => self.handle_reply(&payload, now),
+                _ => {}
+            }
+        }
+
+        while let Some(oldest) = self.awaiting.front() {
+            if now.saturating_duration_since(oldest.at) < REPLY_DEADLINE {
+                break;
+            }
+            warn!(
+                pipe_id = self.pipe_id,
+                seq = ?oldest.seq,
+                "Discord 没有回复这次 Activity 更新"
+            );
+            self.awaiting.pop_front();
+        }
+        true
+    }
+}
+
+struct PipeTrouble {
+    failures: usize,
+    retry_at: Instant,
+}
+
+struct DuplicatePipe {
+    user_id: String,
+    recheck_at: Instant,
+}
+
 struct RpcWorker<C: Connector> {
     connector: C,
-    transport: Option<C::Transport>,
+    clients: Vec<Client<C::Transport>>,
+    handshakes: Vec<C::Handshake>,
+    troubles: BTreeMap<u8, PipeTrouble>,
+    duplicates: BTreeMap<u8, DuplicatePipe>,
     is_enabled: bool,
     show_when_paused: bool,
     display_mode: DiscordDisplayMode,
@@ -513,14 +652,8 @@ struct RpcWorker<C: Connector> {
     pending_audio: Option<AudioInfoPayload>,
     // 后端自己从缓存文件头读到的规格, 比前端转一圈送回来的早几百毫秒
     header: Option<AudioHeaderSpecs>,
-    // 这条连接上 Discord 现在拿着什么。`None` 表示不确定 (更新被拒绝之后)
-    last_written: Option<Desired>,
-    // 被 Discord 拒绝的那张卡片, 内容不变就不再重发
-    rejected: Option<Desired>,
     hold_until: Option<Instant>,
-    policy: SendPolicy,
-    awaiting: VecDeque<Awaiting>,
-    next_connect_at: Option<Instant>,
+    next_scan: Option<Instant>,
     nonce_counter: u64,
 }
 
@@ -528,7 +661,10 @@ impl<C: Connector> RpcWorker<C> {
     fn new(connector: C) -> Self {
         Self {
             connector,
-            transport: None,
+            clients: Vec::new(),
+            handshakes: Vec::new(),
+            troubles: BTreeMap::new(),
+            duplicates: BTreeMap::new(),
             is_enabled: false,
             show_when_paused: false,
             display_mode: DiscordDisplayMode::Name,
@@ -536,12 +672,8 @@ impl<C: Connector> RpcWorker<C> {
             playback: None,
             pending_audio: None,
             header: None,
-            last_written: None,
-            rejected: None,
             hold_until: None,
-            policy: SendPolicy::default(),
-            awaiting: VecDeque::new(),
-            next_connect_at: None,
+            next_scan: None,
             nonce_counter: 0,
         }
     }
@@ -551,36 +683,14 @@ impl<C: Connector> RpcWorker<C> {
             RpcMessage::Enable => {
                 info!("启用 Discord RPC");
                 self.is_enabled = true;
-                self.next_connect_at = None;
+                self.next_scan = None;
             }
             RpcMessage::Disable => {
                 info!("禁用 Discord RPC");
                 self.is_enabled = false;
-                self.disconnect();
+                self.disconnect_all();
             }
-            RpcMessage::Config(payload) => {
-                info!(
-                    show_when_paused = ?payload.show_when_paused,
-                    display_mode = ?payload.display_mode,
-                    app_name_mode = ?payload.app_name_mode,
-                    third_line = ?payload.third_line,
-                    artist_separator = ?payload.artist_separator,
-                    show_translation = payload.show_translation,
-                    links = payload.links,
-                    "更新 Discord 配置",
-                );
-                self.show_when_paused = payload.show_when_paused;
-                self.options = CardOptions {
-                    app_name_mode: payload.app_name_mode,
-                    third_line: payload.third_line,
-                    artist_separator: payload.artist_separator,
-                    show_translation: payload.show_translation,
-                    links: payload.links,
-                };
-                if let Some(mode) = payload.display_mode {
-                    self.display_mode = mode;
-                }
-            }
+            RpcMessage::Config(payload) => self.handle_config(payload),
             RpcMessage::Track(update) => self.handle_track(*update, at),
             RpcMessage::AudioHeader(specs) => {
                 if specs.stream != 0 {
@@ -648,6 +758,30 @@ impl<C: Connector> RpcWorker<C> {
                     };
                 }
             }
+        }
+    }
+
+    fn handle_config(&mut self, payload: DiscordConfigPayload) {
+        info!(
+            show_when_paused = ?payload.show_when_paused,
+            display_mode = ?payload.display_mode,
+            app_name_mode = ?payload.app_name_mode,
+            third_line = ?payload.third_line,
+            artist_separator = ?payload.artist_separator,
+            show_translation = payload.show_translation,
+            links = payload.links,
+            "更新 Discord 配置",
+        );
+        self.show_when_paused = payload.show_when_paused;
+        self.options = CardOptions {
+            app_name_mode: payload.app_name_mode,
+            third_line: payload.third_line,
+            artist_separator: payload.artist_separator,
+            show_translation: payload.show_translation,
+            links: payload.links,
+        };
+        if let Some(mode) = payload.display_mode {
+            self.display_mode = mode;
         }
     }
 
@@ -730,20 +864,19 @@ impl<C: Connector> RpcWorker<C> {
         Some(audio)
     }
 
-    fn drop_connection(&mut self) {
-        self.transport = None;
-        self.last_written = None;
-        self.rejected = None;
-        self.awaiting.clear();
-    }
-
-    fn disconnect(&mut self) {
-        if let Some(mut transport) = self.transport.take() {
+    fn disconnect_all(&mut self) {
+        let clients = std::mem::take(&mut self.clients);
+        for mut client in clients {
             let nonce = self.next_nonce();
-            let _ = transport.write_frame(OP_FRAME, &activity_frame(&Desired::Clear, &nonce));
-            let _ = transport.write_frame(OP_CLOSE, &json!({}));
+            let _ = client
+                .transport
+                .write_frame(OP_FRAME, &activity_frame(&Desired::Clear, &nonce));
+            let _ = client.transport.write_frame(OP_CLOSE, &json!({}));
         }
-        self.drop_connection();
+        self.handshakes.clear();
+        self.troubles.clear();
+        self.duplicates.clear();
+        self.next_scan = None;
     }
 
     fn next_nonce(&mut self) -> String {
@@ -751,182 +884,263 @@ impl<C: Connector> RpcWorker<C> {
         format!("inflink-{}-{}", std::process::id(), self.nonce_counter)
     }
 
-    /// 读走 Discord 的回复: 确认、拒绝、心跳和关闭
-    fn drain_replies(&mut self, now: Instant) {
-        let Some(transport) = &mut self.transport else {
-            return;
-        };
+    fn record_trouble(&mut self, pipe_id: u8, now: Instant) {
+        let failures = self.troubles.get(&pipe_id).map_or(0, |t| t.failures);
+        let rest = PIPE_BACKOFF_SECS[failures.min(PIPE_BACKOFF_SECS.len() - 1)];
+        self.troubles.insert(
+            pipe_id,
+            PipeTrouble {
+                failures: failures + 1,
+                retry_at: now + Duration::from_secs(rest),
+            },
+        );
+    }
 
-        let frames = match transport.read_frames() {
-            Ok(frames) => frames,
-            Err(e) => {
-                warn!("读取 Discord IPC 失败: {e}, 尝试重连");
-                self.drop_connection();
-                self.next_connect_at = Some(now);
-                return;
+    fn note_client_dropped(&mut self, pipe_id: u8, user_id: &str, now: Instant) {
+        self.troubles.remove(&pipe_id);
+        // Same account may be signed in on another Discord client; clear its duplicate hold for
+        // immediate failover
+        self.duplicates.retain(|_, dup| dup.user_id != user_id);
+        self.next_scan = Some(now);
+    }
+
+    fn drain_all_replies(&mut self, now: Instant) {
+        let mut dropped = Vec::new();
+        self.clients.retain_mut(|client| {
+            if client.drain_replies(now) {
+                true
+            } else {
+                dropped.push((client.pipe_id, client.user_id.clone()));
+                false
             }
-        };
+        });
+        for (pipe_id, user_id) in dropped {
+            self.note_client_dropped(pipe_id, &user_id, now);
+        }
+    }
 
-        for (op, payload) in frames {
-            match op {
-                OP_PING => {
-                    if let Some(transport) = &mut self.transport {
-                        let _ = transport.write_frame(OP_PONG, &payload);
+    /// Polls an in-flight handshake; returns `true` when a new active client is added.
+    fn advance_handshake(
+        &mut self,
+        handshake: C::Handshake,
+        patience: Duration,
+        now: Instant,
+    ) -> bool {
+        let pipe_id = handshake.pipe_id();
+        match handshake.poll(patience) {
+            HandshakeProgress::Ready(connected) => {
+                self.troubles.remove(&pipe_id);
+                if self.clients.iter().any(|c| c.user_id == connected.user_id) {
+                    debug!(
+                        pipe_id,
+                        user_id = %connected.user_id,
+                        "Skipping duplicate Discord pipe for already connected account"
+                    );
+                    self.duplicates.insert(
+                        pipe_id,
+                        DuplicatePipe {
+                            user_id: connected.user_id,
+                            recheck_at: now + DUPLICATE_RECHECK,
+                        },
+                    );
+                    return false;
+                }
+                self.duplicates.remove(&pipe_id);
+                info!(
+                    pipe_id,
+                    user_id = %connected.user_id,
+                    "Discord IPC 已连接"
+                );
+                self.clients.push(Client::new(connected));
+                true
+            }
+            HandshakeProgress::Failed(e) => {
+                debug!(pipe_id, "Discord handshake failed: {e}");
+                self.record_trouble(pipe_id, now);
+                false
+            }
+            HandshakeProgress::Waiting(h) if h.age(now) >= HANDSHAKE_PATIENCE => {
+                warn!(
+                    pipe_id,
+                    "Discord accepted the pipe but never sent READY, abandoning handshake"
+                );
+                drop(h);
+                self.record_trouble(pipe_id, now);
+                false
+            }
+            HandshakeProgress::Waiting(h) => {
+                self.handshakes.push(h);
+                false
+            }
+        }
+    }
+
+    /// Advances pending handshakes and, when `allow_open` is true, probes `discord-ipc-0..9`.
+    fn scan_pipes(&mut self, now: Instant, allow_open: bool) -> bool {
+        let mut connected_new = false;
+
+        let pending = std::mem::take(&mut self.handshakes);
+        for handshake in pending {
+            if self.advance_handshake(handshake, Duration::ZERO, now) {
+                connected_new = true;
+            }
+        }
+
+        if !allow_open || self.next_scan.is_some_and(|at| now < at) {
+            return connected_new;
+        }
+
+        for pipe_id in 0..PIPE_COUNT {
+            let taken = self.clients.iter().any(|c| c.pipe_id == pipe_id)
+                || self.handshakes.iter().any(|h| h.pipe_id() == pipe_id);
+            let resting = self
+                .troubles
+                .get(&pipe_id)
+                .is_some_and(|t| now < t.retry_at);
+            let duplicate_hold = self.duplicates.get(&pipe_id).is_some_and(|dup| {
+                now < dup.recheck_at && self.clients.iter().any(|c| c.user_id == dup.user_id)
+            });
+            if taken || resting || duplicate_hold {
+                continue;
+            }
+
+            match self.connector.start_handshake(pipe_id, APP_ID) {
+                Ok(handshake) => {
+                    if self.advance_handshake(handshake, QUICK_HANDSHAKE, now) {
+                        connected_new = true;
                     }
                 }
-                OP_CLOSE => {
-                    warn!(%payload, "Discord 关闭了 IPC 连接");
-                    self.drop_connection();
-                    self.next_connect_at = Some(now);
-                    return;
-                }
-                OP_FRAME => self.handle_reply(&payload, now),
-                _ => {}
-            }
-        }
-
-        while let Some(oldest) = self.awaiting.front() {
-            if now.saturating_duration_since(oldest.at) < REPLY_DEADLINE {
-                break;
-            }
-            warn!(seq = ?oldest.seq, "Discord 没有回复这次 Activity 更新");
-            self.awaiting.pop_front();
-        }
-    }
-
-    fn handle_reply(&mut self, payload: &Value, now: Instant) {
-        let Some(nonce) = payload.get("nonce").and_then(Value::as_str) else {
-            return;
-        };
-        let Some(index) = self.awaiting.iter().position(|a| a.nonce == nonce) else {
-            return;
-        };
-        let Some(sent) = self.awaiting.remove(index) else {
-            return;
-        };
-        let waited_ms = now.saturating_duration_since(sent.at).as_millis();
-
-        if payload.get("evt").and_then(Value::as_str) == Some("ERROR") {
-            let code = payload.pointer("/data/code").and_then(Value::as_i64);
-            let message = payload
-                .pointer("/data/message")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            warn!(
-                seq = ?sent.seq,
-                stage = "rpc_rejected",
-                ?code,
-                message,
-                waited_ms,
-                "Discord 拒绝了 Activity 更新"
-            );
-            // Discord 还拿着之前的卡片, 但那是哪一张已经说不准了
-            if self.last_written.as_ref() == Some(&sent.desired) {
-                self.last_written = None;
-            }
-            self.rejected = Some(sent.desired);
-        } else {
-            debug!(seq = ?sent.seq, stage = "rpc_ack", waited_ms, "Discord 已接受 Activity 更新");
-        }
-    }
-
-    /// 把现状同步给 Discord, 返回最迟多久之后需要再被调用一次
-    fn tick(&mut self, now: Instant) -> Duration {
-        if !self.is_enabled {
-            if self.transport.is_some() {
-                self.disconnect();
-            }
-            return IDLE_TICK;
-        }
-
-        self.drain_replies(now);
-        let desired = self.desired();
-
-        if self.transport.is_none() {
-            // 没有要显示的东西时不必连着 Discord
-            if desired == Desired::Clear {
-                return IDLE_TICK;
-            }
-            if let Some(retry_at) = self.next_connect_at
-                && now < retry_at
-            {
-                return retry_at.duration_since(now).min(IDLE_TICK);
-            }
-            match self.connector.connect(APP_ID) {
-                Ok(transport) => {
-                    info!("Discord IPC 已连接");
-                    self.transport = Some(transport);
-                    // 新连接上还没有设置过任何 Activity
-                    self.last_written = Some(Desired::Clear);
-                    self.next_connect_at = None;
-                    // 握手可能花了几百毫秒, 期间到达的消息还在队列里。
-                    // 先回去把它们处理完, 再按最新的状态写第一张卡片
-                    return Duration::ZERO;
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.troubles.remove(&pipe_id);
+                    self.duplicates.remove(&pipe_id);
                 }
                 Err(e) => {
-                    info!("连接 Discord IPC 失败: {e}. Discord 可能未运行");
-                    self.next_connect_at = Some(now + RECONNECT_DELAY);
-                    return IDLE_TICK;
+                    debug!(pipe_id, "Failed to open Discord IPC pipe: {e}");
+                    self.record_trouble(pipe_id, now);
                 }
             }
         }
 
-        if self.last_written.as_ref() == Some(&desired) || self.rejected.as_ref() == Some(&desired)
-        {
-            return IDLE_TICK;
-        }
+        self.next_scan = Some(if !self.handshakes.is_empty() {
+            now + HANDSHAKE_RECHECK
+        } else if self.clients.is_empty() {
+            now + RECONNECT_DELAY
+        } else {
+            now + RESCAN_INTERVAL
+        });
 
-        if let Some(hold) = self.hold_until
-            && now < hold
-        {
-            return hold.duration_since(now);
-        }
-
-        let wait = self.policy.wait_for(now);
-        if !wait.is_zero() {
-            return wait.min(IDLE_TICK);
-        }
-
-        self.write(desired, now)
+        connected_new
     }
 
-    fn write(&mut self, desired: Desired, now: Instant) -> Duration {
-        let nonce = self.next_nonce();
-        let frame = activity_frame(&desired, &nonce);
-        let seq = self.playback.as_ref().map(|p| p.seq);
-        let Some(transport) = &mut self.transport else {
+    /// Syncs current playback state to all connected Discord clients and returns the next wakeup
+    /// delay.
+    fn tick(&mut self, now: Instant) -> Duration {
+        if !self.is_enabled {
+            if !self.clients.is_empty() || !self.handshakes.is_empty() {
+                self.disconnect_all();
+            }
             return IDLE_TICK;
+        }
+
+        self.drain_all_replies(now);
+        let desired = self.desired();
+        // Don't open new Discord pipes when there is nothing to show; only finish clearing existing
+        // ones
+        let allow_open = desired != Desired::Clear;
+
+        if self.scan_pipes(now, allow_open) && allow_open {
+            // 握手可能花了几百毫秒, 期间到达的消息还在队列里。
+            // 先回去把它们处理完, 再按最新的状态写第一张卡片
+            return Duration::ZERO;
+        }
+
+        let mut next_wait = if allow_open {
+            self.next_scan.map_or(IDLE_TICK, |at| {
+                at.saturating_duration_since(now).min(IDLE_TICK)
+            })
+        } else {
+            IDLE_TICK
         };
 
-        if let Err(e) = transport.write_frame(OP_FRAME, &frame) {
-            warn!("设置 Discord Activity 失败: {e}, 尝试重连");
-            self.drop_connection();
-            // 刚才还好好的连接断了, 多半是 Discord 重启, 马上重连一次
-            self.next_connect_at = Some(now);
-            return RETRY_TICK;
+        let seq = self.playback.as_ref().map(|p| p.seq);
+        let mut dropped = Vec::new();
+        let mut any_failed = false;
+
+        let mut i = 0;
+        while i < self.clients.len() {
+            let up_to_date = self.clients[i].last_written.as_ref() == Some(&desired)
+                || self.clients[i].rejected.as_ref() == Some(&desired);
+            if up_to_date {
+                i += 1;
+                continue;
+            }
+
+            if let Some(hold) = self.hold_until
+                && now < hold
+            {
+                next_wait = next_wait.min(hold.duration_since(now));
+                i += 1;
+                continue;
+            }
+
+            let wait = self.clients[i].policy.wait_for(now);
+            if !wait.is_zero() {
+                next_wait = next_wait.min(wait);
+                i += 1;
+                continue;
+            }
+
+            let nonce = self.next_nonce();
+            let frame = activity_frame(&desired, &nonce);
+            let client = &mut self.clients[i];
+            if let Err(e) = client.transport.write_frame(OP_FRAME, &frame) {
+                warn!(
+                    pipe_id = client.pipe_id,
+                    "设置 Discord Activity 失败: {e}, 尝试重连"
+                );
+                let removed = self.clients.remove(i);
+                dropped.push((removed.pipe_id, removed.user_id));
+                any_failed = true;
+                continue;
+            }
+
+            match &desired {
+                Desired::Clear => debug!(
+                    pipe_id = client.pipe_id,
+                    ?seq,
+                    stage = "rpc_write",
+                    "清除 Discord Activity"
+                ),
+                Desired::Card(state) => debug!(
+                    pipe_id = client.pipe_id,
+                    ?seq,
+                    stage = "rpc_write",
+                    song = %state.card.details,
+                    third_line = ?state.card.third_line,
+                    "更新 Discord Activity"
+                ),
+            }
+
+            client.policy.record(now);
+            client.rejected = None;
+            client.awaiting.push_back(Awaiting {
+                nonce,
+                at: now,
+                seq,
+                desired: desired.clone(),
+            });
+            client.last_written = Some(desired.clone());
+            i += 1;
         }
 
-        match &desired {
-            Desired::Clear => debug!(?seq, stage = "rpc_write", "清除 Discord Activity"),
-            Desired::Card(state) => debug!(
-                ?seq,
-                stage = "rpc_write",
-                song = %state.card.details,
-                third_line = ?state.card.third_line,
-                "更新 Discord Activity"
-            ),
+        for (pipe_id, user_id) in dropped {
+            self.note_client_dropped(pipe_id, &user_id, now);
         }
 
-        self.policy.record(now);
-        self.rejected = None;
-        self.awaiting.push_back(Awaiting {
-            nonce,
-            at: now,
-            seq,
-            desired: desired.clone(),
-        });
-        self.last_written = Some(desired);
-        IDLE_TICK
+        if any_failed && allow_open {
+            return next_wait.min(RETRY_TICK);
+        }
+        next_wait
     }
 }
 
@@ -944,7 +1158,7 @@ fn activity_frame(desired: &Desired, nonce: &str) -> Value {
 
 impl<C: Connector> Drop for RpcWorker<C> {
     fn drop(&mut self) {
-        self.disconnect();
+        self.disconnect_all();
     }
 }
 
@@ -1473,17 +1687,56 @@ mod tests {
         assert_eq!(card.third_line.as_deref(), Some(album));
     }
 
-    #[derive(Default)]
     struct Pipe {
+        user_id: String,
         written: Vec<(u32, Value)>,
         incoming: Vec<(u32, Value)>,
         connects: usize,
         refuse_connect: bool,
+        hang_handshake: bool,
         fail_writes: bool,
     }
 
-    #[derive(Clone, Default)]
-    struct FakeDiscord(Rc<RefCell<Pipe>>);
+    impl Pipe {
+        fn for_user(id: &str) -> Self {
+            Self {
+                user_id: id.to_string(),
+                written: Vec::new(),
+                incoming: Vec::new(),
+                connects: 0,
+                refuse_connect: false,
+                hang_handshake: false,
+                fail_writes: false,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeDiscord {
+        pipes: Rc<RefCell<BTreeMap<u8, Rc<RefCell<Pipe>>>>>,
+        now: Rc<RefCell<Instant>>,
+    }
+
+    impl FakeDiscord {
+        fn with_pipe_zero(now: Instant) -> Self {
+            let mut map = BTreeMap::new();
+            map.insert(0, Rc::new(RefCell::new(Pipe::for_user("u1"))));
+            Self {
+                pipes: Rc::new(RefCell::new(map)),
+                now: Rc::new(RefCell::new(now)),
+            }
+        }
+
+        fn add_pipe(&self, pipe_id: u8, id: &str) {
+            self.pipes
+                .borrow_mut()
+                .insert(pipe_id, Rc::new(RefCell::new(Pipe::for_user(id))));
+        }
+
+        fn pipe(&self, pipe_id: u8) -> Rc<RefCell<Pipe>> {
+            self.pipes.borrow()[&pipe_id].clone()
+        }
+    }
 
     struct FakeTransport(Rc<RefCell<Pipe>>);
 
@@ -1502,16 +1755,58 @@ mod tests {
         }
     }
 
-    impl Connector for FakeDiscord {
+    struct FakeHandshake {
+        pipe_id: u8,
+        pipe: Rc<RefCell<Pipe>>,
+        started: Instant,
+    }
+
+    impl PendingHandshake for FakeHandshake {
         type Transport = FakeTransport;
 
-        fn connect(&mut self, _client_id: &str) -> io::Result<FakeTransport> {
-            let mut pipe = self.0.borrow_mut();
-            pipe.connects += 1;
-            if pipe.refuse_connect {
+        fn pipe_id(&self) -> u8 {
+            self.pipe_id
+        }
+
+        fn age(&self, now: Instant) -> Duration {
+            now.saturating_duration_since(self.started)
+        }
+
+        fn poll(self, _patience: Duration) -> HandshakeProgress<Self, FakeTransport> {
+            let pipe = self.pipe.borrow();
+            if pipe.hang_handshake {
+                drop(pipe);
+                return HandshakeProgress::Waiting(self);
+            }
+            let user_id = pipe.user_id.clone();
+            drop(pipe);
+            HandshakeProgress::Ready(ConnectedPipe {
+                pipe_id: self.pipe_id,
+                user_id,
+                transport: FakeTransport(self.pipe),
+            })
+        }
+    }
+
+    impl Connector for FakeDiscord {
+        type Transport = FakeTransport;
+        type Handshake = FakeHandshake;
+
+        fn start_handshake(&mut self, pipe_id: u8, _client_id: &str) -> io::Result<FakeHandshake> {
+            let Some(pipe) = self.pipes.borrow().get(&pipe_id).cloned() else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            let mut state = pipe.borrow_mut();
+            state.connects += 1;
+            if state.refuse_connect {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
-            Ok(FakeTransport(self.0.clone()))
+            drop(state);
+            Ok(FakeHandshake {
+                pipe_id,
+                pipe,
+                started: *self.now.borrow(),
+            })
         }
     }
 
@@ -1528,11 +1823,12 @@ mod tests {
 
     impl Rig {
         fn new(third_line: DiscordThirdLine, show_when_paused: bool) -> Self {
-            let discord = FakeDiscord::default();
+            let t0 = Instant::now();
+            let discord = FakeDiscord::with_pipe_zero(t0);
             let mut rig = Self {
                 worker: RpcWorker::new(discord.clone()),
                 discord,
-                t0: Instant::now(),
+                t0,
             };
             rig.msg(0, RpcMessage::Enable);
             rig.config(0, third_line, show_when_paused);
@@ -1592,6 +1888,7 @@ mod tests {
 
         fn tick(&mut self, ms: u64) -> Duration {
             let now = self.stamp(ms).mono;
+            *self.discord.now.borrow_mut() = now;
             self.worker.tick(now)
         }
 
@@ -1621,10 +1918,14 @@ mod tests {
             writes
         }
 
-        /// 写给 Discord 的每一个 Activity, 清除时是 `null`
+        /// 写给管道 0 的每一个 Activity, 清除时是 `null`
         fn activities(&self) -> Vec<Value> {
+            self.activities_on(0)
+        }
+
+        fn activities_on(&self, pipe_id: u8) -> Vec<Value> {
             self.discord
-                .0
+                .pipe(pipe_id)
                 .borrow()
                 .written
                 .iter()
@@ -1634,7 +1935,8 @@ mod tests {
         }
 
         fn last_nonce(&self) -> String {
-            let pipe = self.discord.0.borrow();
+            let pipe = self.discord.pipe(0);
+            let pipe = pipe.borrow();
             pipe.written.last().unwrap().1["nonce"]
                 .as_str()
                 .unwrap()
@@ -1642,7 +1944,11 @@ mod tests {
         }
 
         fn reply(&self, frame: Value) {
-            self.discord.0.borrow_mut().incoming.push((OP_FRAME, frame));
+            self.discord
+                .pipe(0)
+                .borrow_mut()
+                .incoming
+                .push((OP_FRAME, frame));
         }
     }
 
@@ -2002,7 +2308,7 @@ mod tests {
             "data": { "code": 4000, "message": "child \"activity\" fails" },
         }));
         assert_eq!(rig.play(250, 20_000, 0.0), [] as [u64; 0]);
-        assert_eq!(rig.worker.last_written, None);
+        assert_eq!(rig.worker.clients[0].last_written, None);
 
         rig.config(20_000, DiscordThirdLine::Album, false);
         assert_eq!(rig.run(20_000, 21_000), [20_000]);
@@ -2014,17 +2320,17 @@ mod tests {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         rig.track(0, song(1, "A"));
         rig.run(0, 200);
-        assert_eq!(rig.worker.awaiting.len(), 1);
+        assert_eq!(rig.worker.clients[0].awaiting.len(), 1);
 
         // 别的回复不算数
         rig.reply(json!({ "cmd": "SET_ACTIVITY", "evt": null, "nonce": "someone-else" }));
         rig.tick(250);
-        assert_eq!(rig.worker.awaiting.len(), 1);
+        assert_eq!(rig.worker.clients[0].awaiting.len(), 1);
 
         rig.reply(json!({ "cmd": "SET_ACTIVITY", "evt": null, "nonce": rig.last_nonce() }));
         rig.tick(300);
-        assert!(rig.worker.awaiting.is_empty());
-        assert!(rig.worker.rejected.is_none());
+        assert!(rig.worker.clients[0].awaiting.is_empty());
+        assert!(rig.worker.clients[0].rejected.is_none());
     }
 
     #[test]
@@ -2034,13 +2340,14 @@ mod tests {
         rig.run(0, 200);
 
         rig.discord
-            .0
+            .pipe(0)
             .borrow_mut()
             .incoming
             .push((OP_PING, json!({ "beat": 7 })));
         rig.tick(250);
 
-        let pipe = rig.discord.0.borrow();
+        let pipe = rig.discord.pipe(0);
+        let pipe = pipe.borrow();
         assert_eq!(pipe.written.last(), Some(&(OP_PONG, json!({ "beat": 7 }))));
     }
 
@@ -2050,16 +2357,16 @@ mod tests {
         rig.track(0, song(1, "A"));
         rig.play(0, 10_000, 0.0);
 
-        rig.discord.0.borrow_mut().fail_writes = true;
+        rig.discord.pipe(0).borrow_mut().fail_writes = true;
         rig.timeline(10_000, 60_000.0, TimelineReason::Seek);
         rig.tick(10_000);
-        assert!(rig.worker.transport.is_none());
+        assert!(rig.worker.clients.is_empty());
 
-        rig.discord.0.borrow_mut().fail_writes = false;
+        rig.discord.pipe(0).borrow_mut().fail_writes = false;
         // 10.05 秒时重连, 下一次同步写出卡片
         assert_eq!(rig.play(10_050, 20_000, 50_000.0), [10_100]);
 
-        assert_eq!(rig.discord.0.borrow().connects, 2);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
         let restored = &rig.activities()[1];
         assert_eq!(restored["details"], "A");
         assert_eq!(start(restored), WALL_T0 - 50_000);
@@ -2068,7 +2375,7 @@ mod tests {
     #[test]
     fn a_missing_discord_is_retried_by_the_clock_not_by_message_count() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.discord.0.borrow_mut().refuse_connect = true;
+        rig.discord.pipe(0).borrow_mut().refuse_connect = true;
         rig.track(0, song(1, "A"));
 
         // 一阵密集的消息不会把重连的冷却提前耗尽
@@ -2076,14 +2383,14 @@ mod tests {
             rig.progress(ms * 10, (ms * 10) as f64);
             rig.tick(ms * 10);
         }
-        assert_eq!(rig.discord.0.borrow().connects, 1);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
 
         rig.tick(4900);
-        assert_eq!(rig.discord.0.borrow().connects, 1);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
         rig.tick(5000);
-        assert_eq!(rig.discord.0.borrow().connects, 2);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
 
-        rig.discord.0.borrow_mut().refuse_connect = false;
+        rig.discord.pipe(0).borrow_mut().refuse_connect = false;
         assert_eq!(rig.run(5050, 11_000), [10_050]);
         assert_eq!(rig.activities()[0]["details"], "A");
     }
@@ -2097,7 +2404,7 @@ mod tests {
 
         // 连接发生在这次同步里; 握手期间用户跳到了 191 秒
         rig.tick(100);
-        assert!(rig.activities().is_empty());
+        assert_eq!(rig.activities(), Vec::<Value>::new());
         rig.timeline(120, 191_000.0, TimelineReason::Seek);
 
         assert_eq!(rig.run(150, 10_000), [150]);
@@ -2108,14 +2415,14 @@ mod tests {
     fn nothing_to_show_means_no_connection_and_no_clears() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         rig.run(0, 5000);
-        assert_eq!(rig.discord.0.borrow().connects, 0);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 0);
 
         let mut paused = song(1, "A");
         paused.status = PlaybackStatus::Paused;
         rig.track(5000, paused);
         rig.run(5000, 20_000);
-        assert_eq!(rig.discord.0.borrow().connects, 0);
-        assert!(rig.activities().is_empty());
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 0);
+        assert_eq!(rig.activities(), Vec::<Value>::new());
     }
 
     #[test]
@@ -2127,7 +2434,8 @@ mod tests {
         rig.msg(1000, RpcMessage::Disable);
         rig.tick(1000);
 
-        let pipe = rig.discord.0.borrow();
+        let pipe = rig.discord.pipe(0);
+        let pipe = pipe.borrow();
         let last_two: Vec<u32> = pipe
             .written
             .iter()
@@ -2140,5 +2448,94 @@ mod tests {
             pipe.written[pipe.written.len() - 2].1["args"]["activity"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn multiple_accounts_across_pipes_all_receive_the_card() {
+        let mut rig = Rig::new(DiscordThirdLine::Full, false);
+        rig.discord.add_pipe(1, "u2");
+        rig.track(0, song(1, "A"));
+        rig.run(0, 200);
+
+        assert_eq!(rig.activities_on(0).len(), 1);
+        assert_eq!(rig.activities_on(1).len(), 1);
+        assert_eq!(rig.activities_on(0)[0]["details"], "A");
+        assert_eq!(rig.activities_on(1)[0]["details"], "A");
+    }
+
+    #[test]
+    fn duplicate_clients_for_one_account_dedup_and_fail_over_on_disconnect() {
+        let mut rig = Rig::new(DiscordThirdLine::Full, false);
+        // Same user id on pipe 0 and pipe 2 (e.g. two Discord builds logged into one account)
+        rig.discord.add_pipe(2, "u1");
+        rig.track(0, song(1, "A"));
+        rig.run(0, 200);
+
+        assert_eq!(rig.activities_on(0).len(), 1);
+        assert_eq!(rig.activities_on(2), Vec::<Value>::new());
+        assert_eq!(rig.worker.clients.len(), 1);
+
+        // Pipe 0 disappears; pipe 2 should take over right away
+        rig.discord.pipe(0).borrow_mut().refuse_connect = true;
+        rig.discord.pipe(0).borrow_mut().fail_writes = true;
+        rig.track(5000, song(2, "B"));
+        rig.run(5000, 6000);
+
+        assert_eq!(rig.worker.clients.len(), 1);
+        assert_eq!(rig.worker.clients[0].pipe_id, 2);
+        assert_eq!(rig.activities_on(2).len(), 1);
+        assert_eq!(rig.activities_on(2)[0]["details"], "B");
+    }
+
+    #[test]
+    fn a_hung_pipe_does_not_block_healthy_pipes_and_backs_off() {
+        let mut rig = Rig::new(DiscordThirdLine::Full, false);
+        rig.discord.pipe(0).borrow_mut().hang_handshake = true;
+        rig.discord.add_pipe(1, "u2");
+        rig.track(0, song(1, "A"));
+        rig.run(0, 200);
+
+        // Pipe 1 still connected and received the card despite pipe 0 hanging
+        assert_eq!(rig.activities_on(1).len(), 1);
+        assert_eq!(rig.worker.handshakes.len(), 1);
+
+        // After HANDSHAKE_PATIENCE (30s), pipe 0 handshake is abandoned and put on backoff
+        rig.tick(30_000);
+        assert!(rig.worker.handshakes.is_empty());
+        assert!(rig.worker.troubles.contains_key(&0));
+        let connects_before = rig.discord.pipe(0).borrow().connects;
+
+        // Backoff prevents immediate retry
+        rig.tick(35_000);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, connects_before);
+    }
+
+    #[test]
+    fn dropping_a_pipe_while_paused_does_not_spin_or_reconnect_until_playing() {
+        let mut rig = Rig::new(DiscordThirdLine::Full, false);
+        rig.track(0, song(1, "A"));
+        rig.play(0, 5000, 0.0);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
+
+        // Pause and let Discord close the pipe while nothing should be shown
+        rig.status(5000, PlaybackStatus::Paused);
+        rig.discord
+            .pipe(0)
+            .borrow_mut()
+            .incoming
+            .push((OP_CLOSE, json!({ "code": 4000 })));
+        let wait = rig.tick(5050);
+        assert_eq!(wait, IDLE_TICK);
+        assert!(rig.worker.clients.is_empty());
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
+
+        // Subsequent idle ticks stay at IDLE_TICK and do not reconnect
+        assert_eq!(rig.tick(6050), IDLE_TICK);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
+
+        // Resuming playback reconnects immediately and sends the card
+        rig.status(10_000, PlaybackStatus::Playing);
+        assert_eq!(rig.play(10_000, 11_000, -5000.0), [10_050]);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
     }
 }
