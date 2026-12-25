@@ -11,8 +11,9 @@ sorry for the english, 我的中文不好.
 * third line can be the album (default), the quality netease actually delivered (e.g. `24-bit/48 kHz FLAC`, `256 kbps AAC`), or both
 * song and album can show netease's translated name in brackets (off by default)
 * song info shows up on discord and smtc right away instead of waiting for the cover
+* works across multiple discord clients and fails over if a pipe hangs or closes
 * small icon is no longer cropped
-* english settings page
+* english settings and debug panel (including delivered audio specs)
 * plugin API has more song fields and `getCurrentAudioInfo()`, see [docs/inflink-api.md](./docs/inflink-api.md)
 
 ## 使用方法
