@@ -285,14 +285,12 @@ const fn default_true() -> bool {
 pub enum DiscordThirdLine {
     #[default]
     Album,
-    /// `FLAC 24-bit/48 kHz`、`AAC 256 kbps`
+    /// `24-bit/48 kHz FLAC`, `256 kbps AAC`
     Compact,
-    /// `FLAC 24-bit/48 kHz · 专辑名`
-    ///
-    /// 以前带档位名字的 `Tier` 和 `TierAndAlbum` 已经取消, 存储里残留的旧取值按这一项处理
+    /// `24-bit/48 kHz FLAC · Album` (aliases keep older stored tier choices working)
     #[serde(alias = "Tier", alias = "TierAndAlbum")]
     QualityAndAlbum,
-    /// `FLAC 24-bit/48 kHz, 1695 kbps`
+    /// `24-bit/48 kHz FLAC, 1695 kbps`
     Full,
 }
 
