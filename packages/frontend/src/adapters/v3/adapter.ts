@@ -891,6 +891,7 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		const audioInfoKey = this.currentAudioInfoKey();
 		if (audioInfoKey !== this.lastAudioInfoKey) {
 			this.lastAudioInfoKey = audioInfoKey;
+			this.streamInfoRetries = STREAM_INFO_RETRIES;
 			this.refreshAudioInfo();
 		}
 
