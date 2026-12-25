@@ -38,10 +38,10 @@
 			],
 			"orpheus://orpheus/pub/hybrid/subApp.chunk": [
 				{
-					"type": "regex",
+					"type": "replace",
 					"id": "inflink-disable-native-smtc-subapp",
-					"from": "(setSMTCEnable\\s*\\([^)]*\\)\\s*\\{)",
-					"to": "$1 /* This method has been patched by InfLink-rs to disable native SMTC. */ return Promise.resolve();"
+					"from": "setSMTCEnable(e){",
+					"to": "setSMTCEnable(e){/* This method has been patched by InfLink-rs to disable native SMTC. */return Promise.resolve();"
 				}
 			]
 		}
