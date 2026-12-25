@@ -2,19 +2,17 @@
 
 为网易云音乐提供 SMTC 和 Discord RPC 支持。
 
-## fork stuff
+## Fork 改动
 
-sorry for the english, 我的中文不好.
-
-* song, artist and cover on the discord card are clickable
-* artists can be joined with a comma (default) or a slash
-* third line can be the album (default), the quality netease actually delivered (e.g. `24-bit/48 kHz FLAC`, `256 kbps AAC`), or both
-* song and album can show netease's translated name in brackets (off by default)
-* song info shows up on discord and smtc right away instead of waiting for the cover
-* works across multiple discord clients and fails over if a pipe hangs or closes
-* small icon is no longer cropped
-* english settings and debug panel (including delivered audio specs)
-* plugin API has more song fields and `getCurrentAudioInfo()`, see [docs/inflink-api.md](./docs/inflink-api.md)
+* Discord 卡片上的歌曲名、艺术家和封面支持点击跳转
+* 艺术家分隔符可选逗号（默认）或斜杠
+* 第三行可显示专辑（默认）、网易云实际下发的音质规格（如 `24-bit/48 kHz FLAC`、`256 kbps AAC`）或两者同时显示
+* 歌曲名和专辑名可选附带网易云译名（默认关闭）
+* 切歌时立即更新 Discord 和 SMTC 曲目信息，无需等待封面加载完成
+* 支持多客户端 Discord IPC 自动扫描与故障切换
+* 修复 Discord 卡片小图标被裁剪的问题
+* 设置页与调试面板提供英文界面，调试面板可查看实际下发的音频规格
+* 插件 API 新增更多曲目字段和 `getCurrentAudioInfo()`，详见 [docs/inflink-api.md](./docs/inflink-api.md)
 
 ## 使用方法
 
