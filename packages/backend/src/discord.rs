@@ -20,14 +20,7 @@ use std::{
     },
 };
 
-use discord_rich_presence::activity::{
-    Activity,
-    ActivityType,
-    Assets,
-    Button,
-    StatusDisplayType,
-    Timestamps,
-};
+use serde::Serialize;
 use serde_json::{
     Value,
     json,
@@ -143,8 +136,8 @@ impl Default for CardOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Card {
     app_name: String,
-    details: String,
-    state: String,
+    details: Option<String>,
+    state: Option<String>,
     third_line: Option<String>,
     cover: String,
     song_url: Option<String>,
@@ -163,6 +156,21 @@ fn clip(text: &str) -> String {
 
 fn long_enough(text: &str) -> bool {
     text.trim().chars().count() >= FIELD_MIN_CHARS
+}
+
+/// Clamp a required text field into Discord's `[2, 128]` char range.
+///
+/// One-character titles or artist names (e.g. `光`, `V`) are padded with a zero-width space so
+/// Discord accepts the payload without altering the visible text. Blank fields are omitted.
+fn fit_field(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut fitted = clip(text);
+    if !long_enough(&fitted) {
+        fitted.push('\u{200B}');
+    }
+    Some(fitted)
 }
 
 fn with_translation(name: &str, translation: Option<&str>, show: bool) -> String {
@@ -301,12 +309,16 @@ fn process_cover_url(original_url: Option<&str>) -> String {
     )
 }
 
-fn resolve_app_name(mode: &DiscordAppNameMode, metadata: &MetadataPayload) -> String {
+fn resolve_app_name(
+    mode: &DiscordAppNameMode,
+    metadata: &MetadataPayload,
+    artists: &str,
+) -> String {
     let name = match mode {
         DiscordAppNameMode::Default => APP_NAME_ZH,
         DiscordAppNameMode::DefaultEn => APP_NAME_EN,
         DiscordAppNameMode::Song => &metadata.song_name,
-        DiscordAppNameMode::Artist => &metadata.author_name,
+        DiscordAppNameMode::Artist => artists,
         DiscordAppNameMode::Album => &metadata.album_name,
         DiscordAppNameMode::Custom(text) => text,
     };
@@ -366,16 +378,19 @@ fn build_card_with(
         DiscordThirdLine::Compact => audio.and_then(format_audio_compact).unwrap_or_else(album),
     };
 
+    let artists = format_artists(metadata, options.artist_separator);
+    let details = fit_field(&with_translation(
+        &metadata.song_name,
+        metadata.trans_name.as_deref(),
+        options.show_translation,
+    ));
+    let state = fit_field(&artists);
     let link = |url: Option<String>| url.filter(|_| options.links && in_catalog);
 
     Card {
-        app_name: resolve_app_name(&options.app_name_mode, metadata),
-        details: clip(&with_translation(
-            &metadata.song_name,
-            metadata.trans_name.as_deref(),
-            options.show_translation,
-        )),
-        state: clip(&format_artists(metadata, options.artist_separator)),
+        app_name: resolve_app_name(&options.app_name_mode, metadata, &artists),
+        details,
+        state,
         third_line: Some(clip(&third_line)).filter(|t| long_enough(t)),
         cover: process_cover_url(metadata.cover.as_ref().and_then(|c| c.url.as_deref())),
         song_url: link(catalog_url("song", metadata.ncm_id)),
@@ -457,53 +472,86 @@ enum Desired {
     Card(Box<CardState>),
 }
 
-fn build_activity(state: &CardState) -> Activity<'_> {
+#[derive(Serialize)]
+struct ActivityPayload<'a> {
+    name: &'a str,
+    #[serde(rename = "type")]
+    activity_type: u8,
+    status_display_type: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamps: Option<ActivityTimestamps>,
+    assets: ActivityAssets<'a>,
+    buttons: [ActivityButton<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ActivityTimestamps {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Serialize)]
+struct ActivityAssets<'a> {
+    large_image: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    large_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    large_url: Option<&'a str>,
+    small_image: &'a str,
+    small_text: &'a str,
+    small_url: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActivityButton<'a> {
+    label: &'a str,
+    url: &'a str,
+}
+
+fn build_activity(state: &CardState) -> ActivityPayload<'_> {
+    const ACTIVITY_TYPE_LISTENING: u8 = 2;
+
     let card = &state.card;
-
-    let mut assets = Assets::new()
-        .large_image(card.cover.as_str())
-        .small_image(NCM_SMALL_ICON_URL)
-        .small_text(card.app_name.as_str())
-        .small_url(NCM_HOME_URL);
-    // Listening 类型的卡片把 large_text 画成第三行, 它和封面共用 large_url
-    if let Some(third_line) = &card.third_line {
-        assets = assets.large_text(third_line.as_str());
-    }
-    if let Some(url) = &card.album_url {
-        assets = assets.large_url(url.as_str());
-    }
-
-    let buttons = vec![Button::new(
-        "🎧 Listen",
-        card.song_url.as_deref().unwrap_or(NCM_HOME_URL),
-    )];
-
-    let status_type = match state.display_mode {
-        DiscordDisplayMode::Name => StatusDisplayType::Name,
-        DiscordDisplayMode::State => StatusDisplayType::State,
-        DiscordDisplayMode::Details => StatusDisplayType::Details,
+    let status_display_type = match state.display_mode {
+        DiscordDisplayMode::Name => 0,
+        DiscordDisplayMode::State => 1,
+        DiscordDisplayMode::Details => 2,
     };
 
-    let mut activity = Activity::new()
-        .name(card.app_name.as_str())
-        .details(card.details.as_str())
-        .state(card.state.as_str())
-        .activity_type(ActivityType::Listening)
-        .assets(assets)
-        .buttons(buttons)
-        .status_display_type(status_type);
-
-    if let Some(url) = &card.song_url {
-        activity = activity.details_url(url.as_str());
+    ActivityPayload {
+        name: card.app_name.as_str(),
+        activity_type: ACTIVITY_TYPE_LISTENING,
+        status_display_type,
+        details: card.details.as_deref(),
+        details_url: card.details.as_ref().and(card.song_url.as_deref()),
+        state: card.state.as_deref(),
+        state_url: card.state.as_ref().and(card.artist_url.as_deref()),
+        timestamps: state
+            .timestamps
+            .map(|(start, end)| ActivityTimestamps { start, end }),
+        assets: ActivityAssets {
+            large_image: card.cover.as_str(),
+            // Listening cards render large_text as the third line and share large_url with the
+            // cover
+            large_text: card.third_line.as_deref(),
+            large_url: card.album_url.as_deref(),
+            small_image: NCM_SMALL_ICON_URL,
+            small_text: card.app_name.as_str(),
+            small_url: NCM_HOME_URL,
+        },
+        buttons: [ActivityButton {
+            label: "🎧 Listen",
+            url: card.song_url.as_deref().unwrap_or(NCM_HOME_URL),
+        }],
     }
-    if let Some(url) = &card.artist_url {
-        activity = activity.state_url(url.as_str());
-    }
-    if let Some((start, end)) = state.timestamps {
-        activity = activity.timestamps(Timestamps::new().start(start).end(end));
-    }
-
-    activity
 }
 
 /// 一次已经写出、还没等到回复的更新
@@ -1115,7 +1163,7 @@ impl<C: Connector> RpcWorker<C> {
                     pipe_id = client.pipe_id,
                     ?seq,
                     stage = "rpc_write",
-                    song = %state.card.details,
+                    song = ?state.card.details,
                     third_line = ?state.card.third_line,
                     "更新 Discord Activity"
                 ),
@@ -1506,7 +1554,10 @@ mod tests {
     #[test]
     fn every_artist_is_kept_and_the_first_one_is_linked() {
         let card = build_card(&metadata(), None, &CardOptions::default());
-        assert_eq!(card.state, "哔哩哔哩拜年纪, 洛天依Official, 乐正绫, 裘丹莉");
+        assert_eq!(
+            card.state.as_deref(),
+            Some("哔哩哔哩拜年纪, 洛天依Official, 乐正绫, 裘丹莉")
+        );
         assert_eq!(
             card.artist_url.as_deref(),
             Some("https://music.163.com/artist?id=47090969")
@@ -1525,8 +1576,8 @@ mod tests {
             ..CardOptions::default()
         };
         assert_eq!(
-            build_card(&metadata(), None, &slash).state,
-            "哔哩哔哩拜年纪 / 洛天依Official / 乐正绫 / 裘丹莉"
+            build_card(&metadata(), None, &slash).state.as_deref(),
+            Some("哔哩哔哩拜年纪 / 洛天依Official / 乐正绫 / 裘丹莉")
         );
     }
 
@@ -1535,7 +1586,7 @@ mod tests {
         let mut meta = metadata();
         meta.artists.clear();
         let card = build_card(&meta, None, &CardOptions::default());
-        assert_eq!(card.state, meta.author_name);
+        assert_eq!(card.state.as_deref(), Some(meta.author_name.as_str()));
         assert_eq!(card.artist_url, None);
     }
 
@@ -1572,8 +1623,8 @@ mod tests {
         meta.artists = vec![artist("澤野弘之", Some(1)), artist("Aimer", Some(2))];
 
         let card = build_card(&meta, None, &CardOptions::default());
-        assert_eq!(card.details, "石火");
-        assert_eq!(card.state, "澤野弘之, Aimer");
+        assert_eq!(card.details.as_deref(), Some("石火"));
+        assert_eq!(card.state.as_deref(), Some("澤野弘之, Aimer"));
         assert_eq!(card.third_line.as_deref(), Some("聖槍爆裂ボーイ"));
 
         let shown = CardOptions {
@@ -1581,8 +1632,8 @@ mod tests {
             ..CardOptions::default()
         };
         let card = build_card(&meta, None, &shown);
-        assert_eq!(card.details, "石火 (Stonefire)");
-        assert_eq!(card.state, "澤野弘之, Aimer");
+        assert_eq!(card.details.as_deref(), Some("石火 (Stonefire)"));
+        assert_eq!(card.state.as_deref(), Some("澤野弘之, Aimer"));
         assert_eq!(
             card.third_line.as_deref(),
             Some("聖槍爆裂ボーイ (圣枪爆裂男孩)")
@@ -1592,7 +1643,7 @@ mod tests {
         meta.trans_name = Some("石火".to_string());
         meta.album_trans_name = Some("  ".to_string());
         let card = build_card(&meta, None, &shown);
-        assert_eq!(card.details, "石火");
+        assert_eq!(card.details.as_deref(), Some("石火"));
         assert_eq!(card.third_line.as_deref(), Some("聖槍爆裂ボーイ"));
     }
 
@@ -1636,16 +1687,50 @@ mod tests {
     #[test]
     fn app_name_follows_the_chosen_mode() {
         let meta = metadata();
-        let name = |mode| resolve_app_name(&mode, &meta);
-        assert_eq!(name(DiscordAppNameMode::Default), "网易云音乐");
-        assert_eq!(name(DiscordAppNameMode::DefaultEn), "NetEase CloudMusic");
-        assert_eq!(name(DiscordAppNameMode::Song), "刹那芳华");
+        let name = |mode, sep| {
+            build_card(
+                &meta,
+                None,
+                &CardOptions {
+                    app_name_mode: mode,
+                    artist_separator: sep,
+                    ..CardOptions::default()
+                },
+            )
+            .app_name
+        };
         assert_eq!(
-            name(DiscordAppNameMode::Custom("网易云音乐".into())),
+            name(DiscordAppNameMode::Default, DiscordArtistSeparator::Comma),
             "网易云音乐"
         );
         assert_eq!(
-            name(DiscordAppNameMode::Custom(String::new())),
+            name(DiscordAppNameMode::DefaultEn, DiscordArtistSeparator::Comma),
+            "NetEase CloudMusic"
+        );
+        assert_eq!(
+            name(DiscordAppNameMode::Song, DiscordArtistSeparator::Comma),
+            "刹那芳华"
+        );
+        assert_eq!(
+            name(DiscordAppNameMode::Artist, DiscordArtistSeparator::Comma),
+            "哔哩哔哩拜年纪, 洛天依Official, 乐正绫, 裘丹莉"
+        );
+        assert_eq!(
+            name(DiscordAppNameMode::Artist, DiscordArtistSeparator::Slash),
+            "哔哩哔哩拜年纪 / 洛天依Official / 乐正绫 / 裘丹莉"
+        );
+        assert_eq!(
+            name(
+                DiscordAppNameMode::Custom("网易云音乐".into()),
+                DiscordArtistSeparator::Comma,
+            ),
+            "网易云音乐"
+        );
+        assert_eq!(
+            name(
+                DiscordAppNameMode::Custom(String::new()),
+                DiscordArtistSeparator::Comma,
+            ),
             "网易云音乐"
         );
     }
@@ -1656,9 +1741,35 @@ mod tests {
         meta.song_name = "长".repeat(200);
         meta.album_name = "A".to_string();
         let card = build_card(&meta, None, &CardOptions::default());
-        assert_eq!(card.details.chars().count(), FIELD_MAX_CHARS);
-        assert!(card.details.ends_with('\u{2026}'));
+        let details = card.details.as_deref().unwrap();
+        assert_eq!(details.chars().count(), FIELD_MAX_CHARS);
+        assert!(details.ends_with('\u{2026}'));
         assert_eq!(card.third_line, None);
+
+        // One-char titles and artists are padded to satisfy Discord's 2-char minimum
+        meta.song_name = "光".to_string();
+        meta.artists = vec![artist("V", Some(1))];
+        let card = build_card(&meta, None, &CardOptions::default());
+        assert_eq!(card.details.as_deref(), Some("光\u{200B}"));
+        assert_eq!(card.state.as_deref(), Some("V\u{200B}"));
+
+        // Blank fields and their URLs are omitted from the serialized activity
+        meta.song_name = "   ".to_string();
+        meta.artists.clear();
+        meta.author_name = String::new();
+        let card = build_card(&meta, None, &CardOptions::default());
+        let payload = serde_json::to_value(build_activity(&CardState {
+            card,
+            display_mode: DiscordDisplayMode::Details,
+            timestamps: None,
+        }))
+        .unwrap();
+        assert_eq!(payload["type"], 2);
+        assert_eq!(payload["status_display_type"], 2);
+        assert!(payload.get("details").is_none());
+        assert!(payload.get("details_url").is_none());
+        assert!(payload.get("state").is_none());
+        assert!(payload.get("state_url").is_none());
     }
 
     #[test]
@@ -1979,13 +2090,13 @@ mod tests {
     #[test]
     fn stable_playback_is_written_exactly_once() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
 
         let writes = rig.play(0, 60_000, 0.0);
 
         assert_eq!(writes, [100]);
         let activities = rig.activities();
-        assert_eq!(activities[0]["details"], "A");
+        assert_eq!(activities[0]["details"], "Track A");
         assert_eq!(start(&activities[0]), WALL_T0);
         assert_eq!(
             activities[0]["timestamps"]["end"].as_i64(),
@@ -2000,7 +2111,7 @@ mod tests {
     #[test]
     fn the_next_songs_audio_never_touches_the_card_on_screen() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         // B 的规格先到, B 的快照还没到
@@ -2013,7 +2124,7 @@ mod tests {
         );
         assert_eq!(rig.run(5000, 9000), [] as [u64; 0]);
 
-        let mut next = song(2, "B");
+        let mut next = song(2, "Track B");
         next.audio = None;
         next.audio_pending = true;
         rig.track(9000, next);
@@ -2021,14 +2132,14 @@ mod tests {
 
         let activities = rig.activities();
         assert_eq!(activities.len(), 2);
-        assert_eq!(activities[1]["details"], "B");
+        assert_eq!(activities[1]["details"], "Track B");
         assert_eq!(third(&activities[1]), Some("48 kHz MP3, 320 kbps"));
     }
 
     #[test]
     fn late_quality_fills_in_once_without_moving_progress() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut track = song(1, "A");
+        let mut track = song(1, "Track A");
         track.audio = None;
         track.audio_pending = true;
         rig.track(0, track);
@@ -2053,7 +2164,7 @@ mod tests {
     #[test]
     fn quality_that_arrives_within_the_settle_window_is_in_the_first_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut track = song(1, "A");
+        let mut track = song(1, "Track A");
         track.audio = Some(AudioInfoPayload {
             seq: 1,
             ..audio(Some("flac"), Some(1_596_360), None, None)
@@ -2078,7 +2189,7 @@ mod tests {
     #[test]
     fn a_header_read_by_the_backend_completes_the_first_card_on_its_own() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut track = song(1, "A");
+        let mut track = song(1, "Track A");
         // 从磁盘缓存恢复的条目: 没有采样率, 也没有位深
         track.audio = Some(AudioInfoPayload {
             seq: 1,
@@ -2115,7 +2226,7 @@ mod tests {
     #[test]
     fn a_header_for_another_stream_is_not_applied() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut track = song(1, "A");
+        let mut track = song(1, "Track A");
         track.audio = Some(AudioInfoPayload {
             seq: 1,
             stream: 8,
@@ -2142,7 +2253,7 @@ mod tests {
     #[test]
     fn paused_and_hidden_clears_once() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 10_000, 0.0);
 
         rig.status(10_000, PlaybackStatus::Paused);
@@ -2160,7 +2271,7 @@ mod tests {
     #[test]
     fn paused_and_visible_writes_one_frozen_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, true);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 10_000, 0.0);
 
         rig.status(10_000, PlaybackStatus::Paused);
@@ -2173,7 +2284,7 @@ mod tests {
 
         assert_eq!(writes, [10_800]);
         let paused = &rig.activities()[1];
-        assert_eq!(paused["details"], "A");
+        assert_eq!(paused["details"], "Track A");
         // 暂停在 10 秒处: 进度条冻结在那一刻
         assert_eq!(start(paused), WALL_T0 + ONE_YEAR_MS);
 
@@ -2186,7 +2297,7 @@ mod tests {
     #[test]
     fn an_explicit_seek_is_written_however_short() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 10_000, 0.0);
 
         // 往前跳 1 秒
@@ -2201,7 +2312,7 @@ mod tests {
     #[test]
     fn progress_noise_is_not_a_seek_but_a_real_jump_is() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 10_000, 0.0);
 
         // 上报的位置比预期晚了 0.9 秒: 在容差之内
@@ -2217,13 +2328,13 @@ mod tests {
     #[test]
     fn a_song_without_a_duration_still_gets_its_first_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut track = song(1, "A");
+        let mut track = song(1, "Track A");
         track.metadata.duration = None;
         rig.track(0, track);
 
         assert_eq!(rig.run(0, 3000), [100]);
         let first = &rig.activities()[0];
-        assert_eq!(first["details"], "A");
+        assert_eq!(first["details"], "Track A");
         assert!(first.get("timestamps").is_none());
 
         // 时长随后跟着进度到达 (v2 客户端)
@@ -2235,31 +2346,31 @@ mod tests {
     #[test]
     fn rapid_skipping_delivers_only_the_latest_song_one_spacing_later() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         let mut writes = rig.run(0, 950);
-        rig.track(1000, song(2, "B"));
+        rig.track(1000, song(2, "Track B"));
         writes.extend(rig.run(1000, 1950));
-        rig.track(2000, song(3, "C"));
+        rig.track(2000, song(3, "Track C"));
         writes.extend(rig.run(2000, 2950));
-        rig.track(3000, song(4, "D"));
+        rig.track(3000, song(4, "Track D"));
         writes.extend(rig.play(3000, 20_000, -3000.0));
 
         assert_eq!(writes, [100, 4100]);
         let activities = rig.activities();
-        assert_eq!(activities[0]["details"], "A");
-        assert_eq!(activities[1]["details"], "D");
+        assert_eq!(activities[0]["details"], "Track A");
+        assert_eq!(activities[1]["details"], "Track D");
         assert_eq!(start(&activities[1]), WALL_T0 + 3000);
     }
 
     #[test]
     fn a_song_ending_into_the_next_one_never_clears_the_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 200_000, 0.0);
 
         rig.status(200_000, PlaybackStatus::Paused);
         let mut writes = rig.run(200_000, 200_250);
-        let mut next = song(2, "B");
+        let mut next = song(2, "Track B");
         next.status = PlaybackStatus::Paused;
         rig.track(200_300, next);
         writes.extend(rig.run(200_300, 200_300));
@@ -2269,17 +2380,17 @@ mod tests {
         assert_eq!(writes, [200_350]);
         let activities = rig.activities();
         assert_eq!(activities.len(), 2);
-        assert_eq!(activities[1]["details"], "B");
+        assert_eq!(activities[1]["details"], "Track B");
         assert_eq!(start(&activities[1]), WALL_T0 + 200_350);
     }
 
     #[test]
     fn an_update_for_the_same_play_keeps_its_progress() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 30_000, 0.0);
 
-        let mut refreshed = song(1, "A");
+        let mut refreshed = song(1, "Track A");
         refreshed.position_ms = 0.0;
         refreshed.metadata.cover = Some(CoverPayload {
             url: Some("http://p1.music.126.net/new.jpg".to_string()),
@@ -2298,7 +2409,7 @@ mod tests {
     #[test]
     fn a_rejected_card_is_not_resent_until_it_changes() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         rig.reply(json!({
@@ -2318,7 +2429,7 @@ mod tests {
     #[test]
     fn an_accepted_card_is_matched_to_its_write() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
         assert_eq!(rig.worker.clients[0].awaiting.len(), 1);
 
@@ -2336,7 +2447,7 @@ mod tests {
     #[test]
     fn a_ping_is_answered() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         rig.discord
@@ -2354,7 +2465,7 @@ mod tests {
     #[test]
     fn a_broken_pipe_reconnects_at_once_and_restores_the_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 10_000, 0.0);
 
         rig.discord.pipe(0).borrow_mut().fail_writes = true;
@@ -2368,7 +2479,7 @@ mod tests {
 
         assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
         let restored = &rig.activities()[1];
-        assert_eq!(restored["details"], "A");
+        assert_eq!(restored["details"], "Track A");
         assert_eq!(start(restored), WALL_T0 - 50_000);
     }
 
@@ -2376,7 +2487,7 @@ mod tests {
     fn a_missing_discord_is_retried_by_the_clock_not_by_message_count() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         rig.discord.pipe(0).borrow_mut().refuse_connect = true;
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
 
         // 一阵密集的消息不会把重连的冷却提前耗尽
         for ms in 0..200 {
@@ -2392,13 +2503,13 @@ mod tests {
 
         rig.discord.pipe(0).borrow_mut().refuse_connect = false;
         assert_eq!(rig.run(5050, 11_000), [10_050]);
-        assert_eq!(rig.activities()[0]["details"], "A");
+        assert_eq!(rig.activities()[0]["details"], "Track A");
     }
 
     #[test]
     fn what_arrives_during_the_handshake_is_in_the_first_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        let mut resumed = song(1, "A");
+        let mut resumed = song(1, "Track A");
         resumed.position_ms = 0.0;
         rig.track(0, resumed);
 
@@ -2417,7 +2528,7 @@ mod tests {
         rig.run(0, 5000);
         assert_eq!(rig.discord.pipe(0).borrow().connects, 0);
 
-        let mut paused = song(1, "A");
+        let mut paused = song(1, "Track A");
         paused.status = PlaybackStatus::Paused;
         rig.track(5000, paused);
         rig.run(5000, 20_000);
@@ -2428,7 +2539,7 @@ mod tests {
     #[test]
     fn disabling_clears_and_closes() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         rig.msg(1000, RpcMessage::Disable);
@@ -2454,13 +2565,13 @@ mod tests {
     fn multiple_accounts_across_pipes_all_receive_the_card() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         rig.discord.add_pipe(1, "u2");
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         assert_eq!(rig.activities_on(0).len(), 1);
         assert_eq!(rig.activities_on(1).len(), 1);
-        assert_eq!(rig.activities_on(0)[0]["details"], "A");
-        assert_eq!(rig.activities_on(1)[0]["details"], "A");
+        assert_eq!(rig.activities_on(0)[0]["details"], "Track A");
+        assert_eq!(rig.activities_on(1)[0]["details"], "Track A");
     }
 
     #[test]
@@ -2468,7 +2579,7 @@ mod tests {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         // Same user id on pipe 0 and pipe 2 (e.g. two Discord builds logged into one account)
         rig.discord.add_pipe(2, "u1");
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         assert_eq!(rig.activities_on(0).len(), 1);
@@ -2478,13 +2589,13 @@ mod tests {
         // Pipe 0 disappears; pipe 2 should take over right away
         rig.discord.pipe(0).borrow_mut().refuse_connect = true;
         rig.discord.pipe(0).borrow_mut().fail_writes = true;
-        rig.track(5000, song(2, "B"));
+        rig.track(5000, song(2, "Track B"));
         rig.run(5000, 6000);
 
         assert_eq!(rig.worker.clients.len(), 1);
         assert_eq!(rig.worker.clients[0].pipe_id, 2);
         assert_eq!(rig.activities_on(2).len(), 1);
-        assert_eq!(rig.activities_on(2)[0]["details"], "B");
+        assert_eq!(rig.activities_on(2)[0]["details"], "Track B");
     }
 
     #[test]
@@ -2492,7 +2603,7 @@ mod tests {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
         rig.discord.pipe(0).borrow_mut().hang_handshake = true;
         rig.discord.add_pipe(1, "u2");
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.run(0, 200);
 
         // Pipe 1 still connected and received the card despite pipe 0 hanging
@@ -2513,7 +2624,7 @@ mod tests {
     #[test]
     fn dropping_a_pipe_while_paused_does_not_spin_or_reconnect_until_playing() {
         let mut rig = Rig::new(DiscordThirdLine::Full, false);
-        rig.track(0, song(1, "A"));
+        rig.track(0, song(1, "Track A"));
         rig.play(0, 5000, 0.0);
         assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
 
