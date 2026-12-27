@@ -291,17 +291,25 @@ export function DebugPanel({
 					/>
 					<DebugRow
 						label={debug.bitrate}
-						value={audio?.bitrate && `${Math.round(audio.bitrate / 1000)} kbps`}
+						value={
+							audio?.bitrate != null
+								? `${Math.round(audio.bitrate / 1000)} kbps`
+								: null
+						}
 						mono
 					/>
 					<DebugRow
 						label={debug.sampleRate}
-						value={audio?.sampleRate && `${audio.sampleRate / 1000} kHz`}
+						value={
+							audio?.sampleRate != null
+								? `${audio.sampleRate / 1000} kHz`
+								: null
+						}
 						mono
 					/>
 					<DebugRow
 						label={debug.bitDepth}
-						value={audio?.bitDepth && `${audio.bitDepth}-bit`}
+						value={audio?.bitDepth != null ? `${audio.bitDepth}-bit` : null}
 						mono
 					/>
 				</DebugSection>

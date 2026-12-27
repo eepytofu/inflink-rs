@@ -31,7 +31,6 @@ export function toArtistInfos(
 		result.push({
 			name,
 			id: parseCatalogId(artist.id),
-			transName: nonEmpty(artist.transName) ?? nonEmpty(artist.trans),
 		});
 	}
 	return result.length > 0 ? result : undefined;

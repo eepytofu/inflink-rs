@@ -19,13 +19,6 @@ export interface ArtistInfo {
 	name: string;
 	/** 网易云的艺术家 ID。本地歌曲、播客等没有曲库 ID 的情况下不存在 */
 	id?: number | undefined;
-	/**
-	 * 网易云提供的译名，没有时不存在
-	 *
-	 * In practice always missing on the v3 client: the player's artist objects
-	 * come with the translation blanked, it only exists on the artist page
-	 */
-	transName?: string | undefined;
 }
 
 /**

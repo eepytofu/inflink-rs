@@ -5,8 +5,6 @@ import type { AudioDataInfo } from "./api";
 export interface Artist {
 	id: string | number | undefined | null;
 	name: string;
-	trans?: string | null;
-	transName?: string | null;
 }
 
 export interface AudioLoadInfo {

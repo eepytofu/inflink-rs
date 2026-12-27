@@ -22,10 +22,10 @@ import {
 	isSameSong,
 	type TypedEventListenerOrEventListenerObject,
 	TypedEventTarget,
+	throttle,
 } from "@/utils";
 import logger from "@/utils/logger";
 
-const TIMELINE_INTERVAL_MS = 1000;
 // The native session outlives individual adapters.
 let nextTrackSeq = 0;
 
@@ -59,12 +59,22 @@ export abstract class BaseNcmAdapter
 	protected trackSeq = 0;
 	private currentSong: SongInfo | null = null;
 	private trackCover: TrackCover | null = null;
-	private lastTimelineDispatch = Number.NEGATIVE_INFINITY;
+
+	protected readonly dispatchTimelineThrottled: () => void;
+	protected readonly resetTimelineThrottle: () => void;
 
 	protected abstract onAudioDataSubscriptionStarted(): void;
 	protected abstract onAudioDataSubscriptionEnded(): void;
 
 	private audioDataListeners = new Set<AudioDataListener>();
+
+	constructor() {
+		super();
+		[this.dispatchTimelineThrottled, , this.resetTimelineThrottle] = throttle(
+			() => this.dispatchTimelineUpdateNow(),
+			1000,
+		);
+	}
 
 	public abstract initialize(): Promise<void>;
 	public abstract dispose(): void;
@@ -340,19 +350,10 @@ export abstract class BaseNcmAdapter
 			totalTime: this.musicDuration,
 		});
 
-		// 用时间戳而不是定时器来限流：窗口最小化时定时器会被大幅推迟，
-		// 靠定时器解除限流的话进度更新会跟着卡住
-		if (performance.now() - this.lastTimelineDispatch >= TIMELINE_INTERVAL_MS) {
-			this.dispatchTimelineUpdateNow();
-		}
-	}
-
-	protected resetTimelineThrottle(): void {
-		this.lastTimelineDispatch = Number.NEGATIVE_INFINITY;
+		this.dispatchTimelineThrottled();
 	}
 
 	protected dispatchTimelineUpdateNow(): void {
-		this.lastTimelineDispatch = performance.now();
 		this.dispatch("timelineUpdate", {
 			currentTime: this.musicPlayProgress,
 			totalTime: this.musicDuration,

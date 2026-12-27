@@ -91,7 +91,7 @@ api.removeEventListener("timelineUpdate", onTimelineUpdate);
 
 | 字段        | 类型                        | 说明                                                             |
 | ----------- | --------------------------- | ---------------------------------------------------------------- |
-| `artists`   | `ArtistInfo[] \| undefined` | 结构化的艺术家列表，每项包含 `name`，以及可选的 `id`、`transName` |
+| `artists`   | `ArtistInfo[] \| undefined` | 结构化的艺术家列表，每项包含 `name`，以及可选的 `id` |
 | `albumId`   | `number \| undefined`       | 网易云专辑 ID                                                    |
 | `transName` | `string \| undefined`       | 网易云提供的歌名译名                                             |
 | `albumTransName` | `string \| undefined`  | 网易云提供的专辑译名                                             |

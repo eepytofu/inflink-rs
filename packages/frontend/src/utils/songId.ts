@@ -21,6 +21,6 @@ export function isSameSong(
 		a.songName === b.songName &&
 		a.authorName === b.authorName &&
 		a.albumName === b.albumName &&
-		a.duration === b.duration
+		(!a.duration || !b.duration || a.duration === b.duration)
 	);
 }

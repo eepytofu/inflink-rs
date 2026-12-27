@@ -468,39 +468,39 @@ mod tests {
         header
     }
 
-    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    fn mp4_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        out.extend_from_slice(kind);
+        out.extend_from_slice(&kind);
         out.extend_from_slice(body);
         out
     }
 
-    fn mp4_header(timescale: u32, entry_rate: u32, duration: u32, handler: &[u8; 4]) -> Vec<u8> {
+    fn mp4_header(timescale: u32, entry_rate: u32, duration: u32, handler: [u8; 4]) -> Vec<u8> {
         let mut mdhd = vec![0u8; 12];
         mdhd.extend_from_slice(&timescale.to_be_bytes());
         mdhd.extend_from_slice(&duration.to_be_bytes());
         mdhd.extend_from_slice(&[0; 4]);
 
         let mut hdlr = vec![0u8; 8];
-        hdlr.extend_from_slice(handler);
+        hdlr.extend_from_slice(&handler);
         hdlr.extend_from_slice(&[0; 13]);
 
         let mut entry = vec![0u8; 24];
         entry.extend_from_slice(&(entry_rate << 16).to_be_bytes());
         let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
-        stsd.extend_from_slice(&mp4_box(b"mp4a", &entry));
+        stsd.extend_from_slice(&mp4_box(*b"mp4a", &entry));
 
-        let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd));
-        let minf = mp4_box(b"minf", &stbl);
+        let stbl = mp4_box(*b"stbl", &mp4_box(*b"stsd", &stsd));
+        let minf = mp4_box(*b"minf", &stbl);
         let mdia = mp4_box(
-            b"mdia",
-            &[mp4_box(b"mdhd", &mdhd), mp4_box(b"hdlr", &hdlr), minf].concat(),
+            *b"mdia",
+            &[mp4_box(*b"mdhd", &mdhd), mp4_box(*b"hdlr", &hdlr), minf].concat(),
         );
         let moov = mp4_box(
-            b"moov",
-            &[mp4_box(b"mvhd", &[0; 100]), mp4_box(b"trak", &mdia)].concat(),
+            *b"moov",
+            &[mp4_box(*b"mvhd", &[0; 100]), mp4_box(*b"trak", &mdia)].concat(),
         );
-        [mp4_box(b"ftyp", b"M4A \0\0\0\0isomiso2"), moov].concat()
+        [mp4_box(*b"ftyp", b"M4A \0\0\0\0isomiso2"), moov].concat()
     }
 
     /// MPEG-1 Layer III, 320 kbps, 44.1 kHz, 无填充: 帧长 1044 字节
@@ -600,7 +600,7 @@ mod tests {
         wrong_block[4] = 0x04;
         assert_eq!(parse_flac(&wrong_block), Err(Miss::Invalid));
 
-        let mut wrong_length = good.clone();
+        let mut wrong_length = good;
         wrong_length[7] = 33;
         assert_eq!(parse_flac(&wrong_length), Err(Miss::Invalid));
 
@@ -613,29 +613,29 @@ mod tests {
 
     #[test]
     fn mp4_rate_needs_both_fields_to_agree() {
-        let specs = parse_mp4(&mp4_header(44_100, 44_100, 44_100 * 200, b"soun")).unwrap();
+        let specs = parse_mp4(&mp4_header(44_100, 44_100, 44_100 * 200, *b"soun")).unwrap();
         assert_eq!(specs.sample_rate, 44_100);
         assert_eq!(specs.bit_depth, None);
         assert!((specs.duration_ms.unwrap() - 200_000.0).abs() < 1.0);
 
         assert_eq!(
-            parse_mp4(&mp4_header(48_000, 44_100, 1, b"soun")),
+            parse_mp4(&mp4_header(48_000, 44_100, 1, *b"soun")),
             Err(Miss::Invalid)
         );
         assert_eq!(
-            parse_mp4(&mp4_header(12_345, 12_345, 1, b"soun")),
+            parse_mp4(&mp4_header(12_345, 12_345, 1, *b"soun")),
             Err(Miss::Invalid)
         );
         // 没有音轨
         assert_eq!(
-            parse_mp4(&mp4_header(44_100, 44_100, 1, b"vide")),
+            parse_mp4(&mp4_header(44_100, 44_100, 1, *b"vide")),
             Err(Miss::NotReady)
         );
     }
 
     #[test]
     fn a_truncated_mp4_is_not_ready_rather_than_wrong() {
-        let full = mp4_header(48_000, 48_000, 48_000, b"soun");
+        let full = mp4_header(48_000, 48_000, 48_000, *b"soun");
         for cut in [20, 60, 150, full.len() - 10] {
             assert_eq!(parse_mp4(&full[..cut]), Err(Miss::NotReady), "cut at {cut}");
         }
@@ -701,7 +701,7 @@ mod tests {
 
         dir.write(
             &format!("1-320-{MD5}.uc"),
-            &mp4_header(44_100, 44_100, 44_100 * 180, b"soun"),
+            &mp4_header(44_100, 44_100, 44_100 * 180, *b"soun"),
         );
         let specs = dir.probe(1, Some(180_000.0)).unwrap();
         assert_eq!((specs.sample_rate, specs.bit_depth), (44_100, None));
