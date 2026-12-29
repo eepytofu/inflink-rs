@@ -74,9 +74,10 @@ const NCM_HOME_URL: &str = "https://music.163.com/";
 const APP_NAME_ZH: &str = "网易云音乐";
 const APP_NAME_EN: &str = "NetEase CloudMusic";
 
-// Discord 会拒绝整个载荷而不是截断超长字段, 太短的字段同样会被拒绝
-const FIELD_MAX_CHARS: usize = 128;
+// Discord 校验文本字段基于 JS 的 string.length（UTF-16 码元，范围 2~128），超出范围会被拒绝
+const FIELD_MAX_UTF16_UNITS: usize = 128;
 const FIELD_MIN_CHARS: usize = 2;
+const COVER_URL_MAX_LEN: usize = 256;
 
 // 例行上报的进度和按锚点推算的位置相差超过这个值, 才认为播放位置真的变了。
 // 用户主动跳转不受它限制
@@ -85,6 +86,7 @@ const PIPE_COUNT: u8 = 10;
 const TRACK_SETTLE: Duration = Duration::from_millis(100);
 const PAUSE_SETTLE: Duration = Duration::from_millis(800);
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const SHORT_LIVED_DISCONNECT: Duration = Duration::from_secs(5);
 const RESCAN_INTERVAL: Duration = Duration::from_secs(15);
 const QUICK_HANDSHAKE: Duration = Duration::from_millis(300);
 const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(30);
@@ -146,28 +148,42 @@ struct Card {
 }
 
 fn clip(text: &str) -> String {
-    if text.chars().count() <= FIELD_MAX_CHARS {
+    let utf16_len: usize = text.chars().map(char::len_utf16).sum();
+    if utf16_len <= FIELD_MAX_UTF16_UNITS {
         return text.to_string();
     }
-    let mut clipped: String = text.chars().take(FIELD_MAX_CHARS - 1).collect();
+
+    let limit = FIELD_MAX_UTF16_UNITS - '\u{2026}'.len_utf16();
+    let mut used = 0;
+    let mut clipped = String::new();
+    for ch in text.chars() {
+        let len = ch.len_utf16();
+        if used + len > limit {
+            break;
+        }
+        clipped.push(ch);
+        used += len;
+    }
     clipped.push('\u{2026}');
     clipped
 }
 
-fn long_enough(text: &str) -> bool {
-    text.trim().chars().count() >= FIELD_MIN_CHARS
+fn fit_optional_field(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (trimmed.chars().count() >= FIELD_MIN_CHARS).then(|| clip(trimmed))
 }
 
-/// Clamp a required text field into Discord's `[2, 128]` char range.
+/// Clamp a required text field into Discord's `[2, 128]` UTF-16 length range.
 ///
 /// One-character titles or artist names (e.g. `光`, `V`) are padded with a zero-width space so
 /// Discord accepts the payload without altering the visible text. Blank fields are omitted.
 fn fit_field(text: &str) -> Option<String> {
-    if text.trim().is_empty() {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let mut fitted = clip(text);
-    if !long_enough(&fitted) {
+    let mut fitted = clip(trimmed);
+    if fitted.chars().count() < FIELD_MIN_CHARS {
         fitted.push('\u{200B}');
     }
     Some(fitted)
@@ -299,14 +315,27 @@ fn catalog_url(path: &str, id: Option<u64>) -> Option<String> {
 }
 
 fn process_cover_url(original_url: Option<&str>) -> String {
-    original_url.map_or_else(
-        || NCM_ICON_ASSET_KEY.to_string(),
-        |url| {
-            let url = url.replace("http://", "https://");
-            let base_url = url.split('?').next().unwrap_or(&url);
-            format!("{base_url}?imageView&enlarge=1&type=jpeg&quality=90&thumbnail=150y150")
-        },
-    )
+    let Some(raw) = original_url.map(str::trim) else {
+        return NCM_ICON_ASSET_KEY.to_string();
+    };
+    let https = if let Some(rest) = raw.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if raw.starts_with("https://") {
+        raw.to_string()
+    } else {
+        return NCM_ICON_ASSET_KEY.to_string();
+    };
+    let base_url = https.split('?').next().unwrap_or(&https);
+    if base_url.len() <= "https://".len() {
+        return NCM_ICON_ASSET_KEY.to_string();
+    }
+    let formatted =
+        format!("{base_url}?imageView&enlarge=1&type=jpeg&quality=90&thumbnail=150y150");
+    if formatted.len() > COVER_URL_MAX_LEN {
+        NCM_ICON_ASSET_KEY.to_string()
+    } else {
+        formatted
+    }
 }
 
 fn resolve_app_name(
@@ -322,11 +351,7 @@ fn resolve_app_name(
         DiscordAppNameMode::Album => &metadata.album_name,
         DiscordAppNameMode::Custom(text) => text,
     };
-    if long_enough(name) {
-        clip(name)
-    } else {
-        APP_NAME_ZH.to_string()
-    }
+    fit_optional_field(name).unwrap_or_else(|| APP_NAME_ZH.to_string())
 }
 
 #[cfg(test)]
@@ -368,7 +393,7 @@ fn build_card_with(
         DiscordThirdLine::Album => album_name.clone(),
         // 音质放前面: 一行放不下时被截掉的是专辑名
         DiscordThirdLine::QualityAndAlbum => match audio.and_then(format_audio_compact) {
-            Some(quality) if long_enough(&metadata.album_name) => {
+            Some(quality) if !album_name.trim().is_empty() => {
                 format!("{quality} · {album_name}")
             }
             Some(quality) => quality,
@@ -391,7 +416,7 @@ fn build_card_with(
         app_name: resolve_app_name(&options.app_name_mode, metadata, &artists),
         details,
         state,
-        third_line: Some(clip(&third_line)).filter(|t| long_enough(t)),
+        third_line: fit_optional_field(&third_line),
         cover: process_cover_url(metadata.cover.as_ref().and_then(|c| c.url.as_deref())),
         song_url: link(catalog_url("song", metadata.ncm_id)),
         artist_url: link(catalog_url(
@@ -568,6 +593,7 @@ struct Client<T: Transport> {
     pipe_id: u8,
     user_id: String,
     transport: T,
+    connected_at: Instant,
     // 这条连接上 Discord 现在拿着什么。`None` 表示不确定 (更新被拒绝之后)
     last_written: Option<Desired>,
     // 被 Discord 拒绝的那张卡片, 内容不变就不再重发
@@ -577,11 +603,12 @@ struct Client<T: Transport> {
 }
 
 impl<T: Transport> Client<T> {
-    fn new(connected: ConnectedPipe<T>) -> Self {
+    fn new(connected: ConnectedPipe<T>, now: Instant) -> Self {
         Self {
             pipe_id: connected.pipe_id,
             user_id: connected.user_id,
             transport: connected.transport,
+            connected_at: now,
             // 新连接上还没有设置过任何 Activity
             last_written: Some(Desired::Clear),
             rejected: None,
@@ -854,12 +881,11 @@ impl<C: Connector> RpcWorker<C> {
         self.pending_audio = None;
 
         // 从缓存文件头读到的规格通常紧跟着就到, 等它一下, 第一张卡片就是完整的。
-        // 快照到达时还处在暂停状态的话 (上一首歌刚自然结束), 按暂停的等待时间来
-        let settle = match update.status {
-            PlaybackStatus::Playing => TRACK_SETTLE,
-            PlaybackStatus::Paused => PAUSE_SETTLE,
+        // 播放中的新曲目直接按短等待计算, 不继承上一首歌暂停留下的 800 ms 缓冲
+        self.hold_until = match update.status {
+            PlaybackStatus::Playing => Some(at.mono + TRACK_SETTLE),
+            PlaybackStatus::Paused => self.hold_until.max(Some(at.mono + PAUSE_SETTLE)),
         };
-        self.hold_until = self.hold_until.max(Some(at.mono + settle));
 
         debug!(
             seq = update.seq,
@@ -944,8 +970,20 @@ impl<C: Connector> RpcWorker<C> {
         );
     }
 
-    fn note_client_dropped(&mut self, pipe_id: u8, user_id: &str, now: Instant) {
-        self.troubles.remove(&pipe_id);
+    fn note_client_dropped(
+        &mut self,
+        pipe_id: u8,
+        user_id: &str,
+        connected_at: Instant,
+        now: Instant,
+    ) {
+        // Back off a pipe that died right after READY so a broken client cannot trigger a tight
+        // zero-delay reconnect loop, while still letting healthy long-lived drops reconnect fast.
+        if now.saturating_duration_since(connected_at) < SHORT_LIVED_DISCONNECT {
+            self.record_trouble(pipe_id, now);
+        } else {
+            self.troubles.remove(&pipe_id);
+        }
         // Same account may be signed in on another Discord client; clear its duplicate hold for
         // immediate failover
         self.duplicates.retain(|_, dup| dup.user_id != user_id);
@@ -958,12 +996,12 @@ impl<C: Connector> RpcWorker<C> {
             if client.drain_replies(now) {
                 true
             } else {
-                dropped.push((client.pipe_id, client.user_id.clone()));
+                dropped.push((client.pipe_id, client.user_id.clone(), client.connected_at));
                 false
             }
         });
-        for (pipe_id, user_id) in dropped {
-            self.note_client_dropped(pipe_id, &user_id, now);
+        for (pipe_id, user_id, connected_at) in dropped {
+            self.note_client_dropped(pipe_id, &user_id, connected_at, now);
         }
     }
 
@@ -977,7 +1015,6 @@ impl<C: Connector> RpcWorker<C> {
         let pipe_id = handshake.pipe_id();
         match handshake.poll(patience) {
             HandshakeProgress::Ready(connected) => {
-                self.troubles.remove(&pipe_id);
                 if self.clients.iter().any(|c| c.user_id == connected.user_id) {
                     debug!(
                         pipe_id,
@@ -999,7 +1036,7 @@ impl<C: Connector> RpcWorker<C> {
                     user_id = %connected.user_id,
                     "Discord IPC 已连接"
                 );
-                self.clients.push(Client::new(connected));
+                self.clients.push(Client::new(connected, now));
                 true
             }
             HandshakeProgress::Failed(e) => {
@@ -1024,7 +1061,7 @@ impl<C: Connector> RpcWorker<C> {
     }
 
     /// Advances pending handshakes and, when `allow_open` is true, probes `discord-ipc-0..9`.
-    fn scan_pipes(&mut self, now: Instant, allow_open: bool) -> bool {
+    fn scan_pipes(&mut self, mut now: Instant, allow_open: bool) -> bool {
         let mut connected_new = false;
 
         let pending = std::mem::take(&mut self.handshakes);
@@ -1052,6 +1089,7 @@ impl<C: Connector> RpcWorker<C> {
                 continue;
             }
 
+            let step_start = Instant::now();
             match self.connector.start_handshake(pipe_id, APP_ID) {
                 Ok(handshake) => {
                     if self.advance_handshake(handshake, QUICK_HANDSHAKE, now) {
@@ -1066,6 +1104,11 @@ impl<C: Connector> RpcWorker<C> {
                     debug!(pipe_id, "Failed to open Discord IPC pipe: {e}");
                     self.record_trouble(pipe_id, now);
                 }
+            }
+            // Account for real blocking QUICK_HANDSHAKE waits without perturbing synthetic tests.
+            let elapsed = step_start.elapsed();
+            if elapsed >= Duration::from_millis(1) {
+                now += elapsed;
             }
         }
 
@@ -1147,7 +1190,7 @@ impl<C: Connector> RpcWorker<C> {
                     "设置 Discord Activity 失败: {e}, 尝试重连"
                 );
                 let removed = self.clients.remove(i);
-                dropped.push((removed.pipe_id, removed.user_id));
+                dropped.push((removed.pipe_id, removed.user_id, removed.connected_at));
                 any_failed = true;
                 continue;
             }
@@ -1181,8 +1224,8 @@ impl<C: Connector> RpcWorker<C> {
             i += 1;
         }
 
-        for (pipe_id, user_id) in dropped {
-            self.note_client_dropped(pipe_id, &user_id, now);
+        for (pipe_id, user_id, connected_at) in dropped {
+            self.note_client_dropped(pipe_id, &user_id, connected_at, now);
         }
 
         if any_failed && allow_open {
@@ -1532,7 +1575,7 @@ mod tests {
         );
         let line = card.third_line.unwrap();
         assert!(line.starts_with("24-bit/48 kHz FLAC · 专"));
-        assert_eq!(line.chars().count(), FIELD_MAX_CHARS);
+        assert_eq!(line.encode_utf16().count(), FIELD_MAX_UTF16_UNITS);
     }
 
     /// 带档位名字的两个选项都已经换成 "音质 · 专辑名", 存储里残留的旧取值不能让整条配置被拒绝
@@ -1742,7 +1785,7 @@ mod tests {
         meta.album_name = "A".to_string();
         let card = build_card(&meta, None, &CardOptions::default());
         let details = card.details.as_deref().unwrap();
-        assert_eq!(details.chars().count(), FIELD_MAX_CHARS);
+        assert_eq!(details.encode_utf16().count(), FIELD_MAX_UTF16_UNITS);
         assert!(details.ends_with('\u{2026}'));
         assert_eq!(card.third_line, None);
 
@@ -2648,5 +2691,63 @@ mod tests {
         rig.status(10_000, PlaybackStatus::Playing);
         assert_eq!(rig.play(10_000, 11_000, -5000.0), [10_050]);
         assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
+    }
+
+    #[test]
+    fn short_lived_disconnect_backs_off_instead_of_spinning() {
+        let mut rig = Rig::new(DiscordThirdLine::Full, false);
+        rig.discord.pipe(0).borrow_mut().fail_writes = true;
+        rig.track(0, song(1, "Track A"));
+
+        // Connects at t=0, fails first write at t=100 (short-lived) -> pipe enters backoff
+        rig.run(0, 5000);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
+        assert!(rig.worker.troubles.contains_key(&0));
+
+        // Still backing off at 10s, retries after 15s backoff elapses
+        rig.tick(10_000);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 1);
+
+        rig.discord.pipe(0).borrow_mut().fail_writes = false;
+        rig.run(15_200, 16_000);
+        assert_eq!(rig.discord.pipe(0).borrow().connects, 2);
+        assert_eq!(rig.activities().len(), 1);
+    }
+
+    #[test]
+    fn cover_url_utf16_clip_trim_and_single_char_album_are_handled() {
+        assert_eq!(process_cover_url(Some("")), NCM_ICON_ASSET_KEY);
+        assert_eq!(
+            process_cover_url(Some("orpheus://cache/cover.jpg")),
+            NCM_ICON_ASSET_KEY
+        );
+        assert_eq!(
+            process_cover_url(Some(&format!("https://example.com/{}", "a".repeat(250)))),
+            NCM_ICON_ASSET_KEY
+        );
+        assert_eq!(
+            process_cover_url(Some("http://p1.music.126.net/a.jpg?param=1")),
+            "https://p1.music.126.net/a.jpg?imageView&enlarge=1&type=jpeg&quality=90&thumbnail=150y150"
+        );
+
+        let padded_one = format!("{}a", " ".repeat(127));
+        assert_eq!(fit_field(&padded_one).as_deref(), Some("a\u{200B}"));
+        let emoji_over = format!("{}🎵", "a".repeat(127));
+        let clipped = fit_field(&emoji_over).unwrap();
+        assert!(clipped.encode_utf16().count() <= FIELD_MAX_UTF16_UNITS);
+        assert!(clipped.ends_with('\u{2026}'));
+
+        let mut meta = metadata();
+        meta.album_name = "x".to_string();
+        let spec = audio(Some("flac"), Some(1_103_664), Some(48_000), Some(24));
+        let card = build_card(
+            &meta,
+            Some(&spec),
+            &CardOptions {
+                third_line: DiscordThirdLine::QualityAndAlbum,
+                ..CardOptions::default()
+            },
+        );
+        assert_eq!(card.third_line.as_deref(), Some("24-bit/48 kHz FLAC · x"));
     }
 }

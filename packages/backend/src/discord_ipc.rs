@@ -14,7 +14,14 @@ use std::{
         Write,
     },
     os::windows::io::AsRawHandle,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
+        mpsc,
+    },
     thread,
     time::{
         Duration,
@@ -133,8 +140,14 @@ fn read_frame_blocking(pipe: &mut File) -> io::Result<(u32, Value)> {
     Ok((op, serde_json::from_slice(&body).unwrap_or(Value::Null)))
 }
 
-fn await_ready(pipe: &mut File) -> io::Result<String> {
+fn await_ready(pipe: &mut File, cancelled: &AtomicBool) -> io::Result<String> {
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Discord handshake cancelled",
+            ));
+        }
         match read_frame_blocking(pipe)? {
             (OP_CLOSE, payload) => {
                 return Err(io::Error::new(
@@ -144,6 +157,12 @@ fn await_ready(pipe: &mut File) -> io::Result<String> {
             }
             (OP_PING, payload) => {
                 pipe.write_all(&encode(OP_PONG, &payload))?;
+            }
+            (_, payload) if payload.get("evt").and_then(Value::as_str) == Some("ERROR") => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("Discord 握手返回错误: {payload}"),
+                ));
             }
             (_, payload) if payload.get("evt").and_then(Value::as_str) == Some("READY") => {
                 let user_id = payload
@@ -190,6 +209,7 @@ impl Transport for PipeTransport {
     }
 
     fn read_frames(&mut self) -> io::Result<Vec<(u32, Value)>> {
+        let mut frames = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             let want = self.available()?.min(chunk.len());
@@ -201,6 +221,7 @@ impl Transport for PipeTransport {
                 break;
             }
             self.incoming.extend_from_slice(&chunk[..read]);
+            frames.extend(take_frames(&mut self.incoming)?);
             if self.incoming.len() > MAX_FRAME + HEADER_LEN {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -208,7 +229,7 @@ impl Transport for PipeTransport {
                 ));
             }
         }
-        take_frames(&mut self.incoming)
+        Ok(frames)
     }
 }
 
@@ -216,6 +237,7 @@ impl Transport for PipeTransport {
 pub struct PipeHandshake {
     pipe: Option<File>,
     answer: mpsc::Receiver<io::Result<String>>,
+    cancelled: Arc<AtomicBool>,
     #[cfg(test)]
     worker: Option<thread::JoinHandle<()>>,
     started: Instant,
@@ -227,11 +249,16 @@ impl PipeHandshake {
         let client_id = client_id.to_owned();
         let mut reader = pipe.try_clone()?;
         let (tx, answer) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         let worker = thread::spawn(move || {
+            if worker_cancelled.load(Ordering::Acquire) {
+                return;
+            }
             let hello = json!({ "v": 1, "client_id": client_id });
             let result = reader
                 .write_all(&encode(OP_HANDSHAKE, &hello))
-                .and_then(|()| await_ready(&mut reader));
+                .and_then(|()| await_ready(&mut reader, &worker_cancelled));
             let _ = tx.send(result);
         });
         #[cfg(not(test))]
@@ -240,6 +267,7 @@ impl PipeHandshake {
         Ok(Self {
             pipe: Some(pipe),
             answer,
+            cancelled,
             #[cfg(test)]
             worker: Some(worker),
             started: Instant::now(),
@@ -286,12 +314,19 @@ impl PendingHandshake for PipeHandshake {
 
 impl Drop for PipeHandshake {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         if let Some(pipe) = &self.pipe {
             // Cancel the cloned handle's blocking read so abandoned handshakes never leak threads.
-            //
-            // Safety: `pipe` is still alive during `drop` and `CancelIoEx` accepts a null
-            // OVERLAPPED.
-            let _ = unsafe { CancelIoEx(HANDLE(pipe.as_raw_handle()), None) };
+            // Retry briefly if the worker was dropped right before entering `read_exact`.
+            for _ in 0..4 {
+                // Safety: `pipe` is still alive during `drop` and `CancelIoEx` accepts a null
+                // OVERLAPPED.
+                let _ = unsafe { CancelIoEx(HANDLE(pipe.as_raw_handle()), None) };
+                match self.answer.recv_timeout(Duration::from_millis(5)) {
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
         }
     }
 }
@@ -457,5 +492,51 @@ mod tests {
         let (pong_op, pong_body) = read_frame_blocking(&mut server).unwrap();
         assert_eq!(pong_op, OP_PONG);
         assert_eq!(pong_body, json!({ "n": 9 }));
+    }
+
+    #[test]
+    fn a_handshake_error_frame_fails_immediately() {
+        let (path, mut server) = serve_pipe("error-evt");
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let handshake = PipeHandshake::start(pipe, 3, "1").unwrap();
+        let _ = read_frame_blocking(&mut server).unwrap();
+
+        server
+            .write_all(&encode(
+                OP_FRAME,
+                &json!({ "evt": "ERROR", "data": { "code": 4000, "message": "bad client" } }),
+            ))
+            .unwrap();
+
+        let HandshakeProgress::Failed(err) = handshake.poll(Duration::from_secs(2)) else {
+            panic!("ERROR event during handshake must fail immediately");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn an_immediately_dropped_handshake_does_not_leak_its_thread() {
+        let (path, _server) = serve_pipe("immediate-drop");
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut handshake = PipeHandshake::start(pipe, 4, "1").unwrap();
+        let worker = handshake.worker.take().unwrap();
+        drop(handshake);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            worker.is_finished(),
+            "immediately dropped handshake leaked worker thread"
+        );
     }
 }
