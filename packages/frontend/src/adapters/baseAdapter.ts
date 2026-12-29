@@ -30,6 +30,18 @@ import logger from "@/utils/logger";
 // The native session outlives individual adapters.
 let nextTrackSeq = 0;
 
+/**
+ * Collapse NetEase CDN shard host flips (p1..p4.music.126.net) and scheme/query
+ * differences so rotating CDN hosts for the same cover do not re-fetch or republish.
+ */
+export function normalizeCoverKey(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	return url
+		.split("?")[0]
+		.replace(/^https?:\/\//i, "")
+		.replace(/^p\d+\.music\.126\.net\//i, "p.music.126.net/");
+}
+
 type AudioDataListener = TypedEventListenerOrEventListenerObject<
 	PlaybackEventMap,
 	"audioDataUpdate"
@@ -211,8 +223,8 @@ export abstract class BaseNcmAdapter
 			!isSameSong(currentSongInfo, this.currentSong) &&
 			!isSameTrackDurationFill(currentSongInfo, this.currentSong);
 
-		const currentCoverUrl = currentSongInfo.cover?.url;
-		const isCoverChanged = currentCoverUrl !== this.lastDispatchedCoverUrl;
+		const currentCoverKey = normalizeCoverKey(currentSongInfo.cover?.url);
+		const isCoverChanged = currentCoverKey !== this.lastDispatchedCoverUrl;
 
 		const rawDuration = currentSongInfo.duration;
 		const duration =
@@ -228,7 +240,7 @@ export abstract class BaseNcmAdapter
 				currentSongInfo.trackId ??
 				(currentSongInfo.ncmId > 0 ? String(currentSongInfo.ncmId) : null);
 			this.lastDispatchedSongId = currentSongInfo.ncmId;
-			this.lastDispatchedCoverUrl = currentCoverUrl;
+			this.lastDispatchedCoverUrl = currentCoverKey;
 
 			this.currentSong = currentSongInfo;
 
@@ -266,7 +278,8 @@ export abstract class BaseNcmAdapter
 					// 无 URL 时的同步微任务也不能覆盖同 tick 内随后到达的真实封面
 					if (
 						seq === this.trackSeq &&
-						result.songInfo.cover?.url === this.currentSong?.cover?.url
+						normalizeCoverKey(result.songInfo.cover?.url) ===
+							normalizeCoverKey(this.currentSong?.cover?.url)
 					) {
 						this.trackCover = { seq, cover: result.cover };
 						this.internal.dispatch("cover", this.trackCover);

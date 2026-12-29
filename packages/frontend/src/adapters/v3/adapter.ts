@@ -17,7 +17,7 @@ import {
 } from "@/utils";
 import logger from "@/utils/logger";
 import type { AudioHeaderResult } from "../adapter";
-import { BaseNcmAdapter } from "../baseAdapter";
+import { BaseNcmAdapter, normalizeCoverKey } from "../baseAdapter";
 import { firstNonEmpty, parseCatalogId, toArtistInfos } from "../metadata";
 import { type AudioPlayer, AudioPlayerWrapper } from "./audioPlayerWrapper";
 import { patchInternalLogger } from "./patchInternalLogger";
@@ -930,11 +930,11 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		const currentRawTrackId = playingInfo.resourceTrackId;
 		const trackChanged =
 			Boolean(currentRawTrackId) && currentRawTrackId !== this.lastTrackId;
-		const currentCoverUrl = playingInfo.resourceCoverUrl || undefined;
+		const currentCoverKey = normalizeCoverKey(playingInfo.resourceCoverUrl);
 		const coverChanged =
 			!trackChanged &&
-			Boolean(currentCoverUrl) &&
-			currentCoverUrl !== this.lastDispatchedCoverUrl;
+			Boolean(currentCoverKey) &&
+			currentCoverKey !== this.lastDispatchedCoverUrl;
 		const currentDuration = isVoiceResourceType(playingInfo.resourceType)
 			? (state["page:vinylPage"]?.currentVoice?.duration ??
 				playingInfo.curVoice?.duration)
