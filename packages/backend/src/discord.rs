@@ -1273,14 +1273,42 @@ fn background_loop(rx: &Receiver<Envelope>) {
     }
 }
 
+static WORKER_HANDLE: LazyLock<Mutex<Option<thread::JoinHandle<()>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 pub fn init() {
+    shutdown();
     let (tx, rx) = mpsc::channel();
     if let Ok(mut guard) = SENDER.lock() {
         *guard = Some(tx);
     }
-    thread::spawn(move || {
-        background_loop(&rx);
-    });
+    match thread::Builder::new()
+        .name("discord-rpc".into())
+        .spawn(move || {
+            background_loop(&rx);
+        }) {
+        Ok(handle) => {
+            if let Ok(mut guard) = WORKER_HANDLE.lock() {
+                *guard = Some(handle);
+            }
+        }
+        Err(e) => {
+            warn!("无法启动 Discord RPC 线程: {e}");
+            if let Ok(mut guard) = SENDER.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+pub fn shutdown() {
+    if let Ok(mut guard) = SENDER.lock() {
+        *guard = None;
+    }
+    let handle = WORKER_HANDLE.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
 }
 
 fn send(msg: RpcMessage, at: Stamp) {

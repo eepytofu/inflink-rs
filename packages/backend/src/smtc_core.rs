@@ -360,19 +360,33 @@ pub fn update_play_state(ctx: &SmtcContext, status: PlaybackStatus) -> Result<()
     Ok(())
 }
 
+fn clamp_timeline_hns(current_ms: f64, total_ms: f64) -> Option<(i64, i64)> {
+    if !current_ms.is_finite() || !total_ms.is_finite() {
+        return None;
+    }
+    let total = total_ms.max(0.0);
+    let pos = current_ms.clamp(0.0, total);
+    Some((
+        (pos * HNS_PER_MILLISECOND) as i64,
+        (total * HNS_PER_MILLISECOND) as i64,
+    ))
+}
+
 #[instrument]
 pub fn update_timeline(ctx: &SmtcContext, current_ms: f64, total_ms: f64) -> Result<()> {
+    let Some((pos_hns, total_hns)) = clamp_timeline_hns(current_ms, total_ms) else {
+        return Ok(());
+    };
+
     let props = SystemMediaTransportControlsTimelineProperties::new()?;
     props.SetStartTime(TimeSpan { duration: 0 })?;
     props.SetMinSeekTime(TimeSpan { duration: 0 })?;
-    props.SetPosition(TimeSpan {
-        duration: (current_ms * HNS_PER_MILLISECOND) as i64,
-    })?;
+    props.SetPosition(TimeSpan { duration: pos_hns })?;
     props.SetMaxSeekTime(TimeSpan {
-        duration: (total_ms * HNS_PER_MILLISECOND) as i64,
+        duration: total_hns,
     })?;
     props.SetEndTime(TimeSpan {
-        duration: (total_ms * HNS_PER_MILLISECOND) as i64,
+        duration: total_hns,
     })?;
 
     ctx.smtc().UpdateTimelineProperties(&props)?;
@@ -538,4 +552,25 @@ pub fn update_metadata(
 pub fn set_enabled(ctx: &SmtcContext, enabled: bool) -> Result<()> {
     ctx.smtc.SetIsEnabled(enabled)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_clamps_overshoot_negative_and_rejects_non_finite() {
+        assert_eq!(clamp_timeline_hns(f64::NAN, 1000.0), None);
+        assert_eq!(clamp_timeline_hns(500.0, f64::INFINITY), None);
+        assert_eq!(clamp_timeline_hns(-10.0, -5.0), Some((0, 0)));
+        assert_eq!(clamp_timeline_hns(100.0, 0.0), Some((0, 0)));
+        assert_eq!(
+            clamp_timeline_hns(185_000.0, 180_000.0),
+            Some((1_800_000_000, 1_800_000_000))
+        );
+        assert_eq!(
+            clamp_timeline_hns(42_000.0, 180_000.0),
+            Some((420_000_000, 1_800_000_000))
+        );
+    }
 }

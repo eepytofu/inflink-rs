@@ -376,13 +376,21 @@ fn probe(dir: &Path, request: &AudioHeaderRequest) -> Result<HeaderSpecs, Miss> 
     probe_file(&path, request.duration_ms)
 }
 
+fn recv_latest(requests: &mpsc::Receiver<AudioHeaderRequest>) -> Option<AudioHeaderRequest> {
+    let mut latest = requests.recv().ok()?;
+    for newer in requests.try_iter() {
+        latest = newer;
+    }
+    Some(latest)
+}
+
 fn run(requests: &mpsc::Receiver<AudioHeaderRequest>) {
     let Some(dir) = cache_dir() else {
         warn!("找不到网易云的缓存目录, 无法读取音频文件头");
         return;
     };
 
-    for request in requests {
+    while let Some(request) = recv_latest(requests) {
         match probe(&dir, &request) {
             Ok(specs) => {
                 debug!(
@@ -421,6 +429,8 @@ fn run(requests: &mpsc::Receiver<AudioHeaderRequest>) {
 
 static SENDER: LazyLock<Mutex<Option<Sender<AudioHeaderRequest>>>> =
     LazyLock::new(|| Mutex::new(None));
+static WORKER_HANDLE: LazyLock<Mutex<Option<thread::JoinHandle<()>>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 pub fn request(request: AudioHeaderRequest) {
     let Ok(mut guard) = SENDER.lock() else {
@@ -429,11 +439,16 @@ pub fn request(request: AudioHeaderRequest) {
 
     let sender = guard.get_or_insert_with(|| {
         let (tx, rx) = mpsc::channel();
-        if let Err(e) = thread::Builder::new()
+        match thread::Builder::new()
             .name("audio-header".into())
             .spawn(move || run(&rx))
         {
-            warn!("无法启动音频文件头读取线程: {e}");
+            Ok(handle) => {
+                if let Ok(mut h) = WORKER_HANDLE.lock() {
+                    *h = Some(handle);
+                }
+            }
+            Err(e) => warn!("无法启动音频文件头读取线程: {e}"),
         }
         tx
     });
@@ -441,6 +456,16 @@ pub fn request(request: AudioHeaderRequest) {
     if sender.send(request).is_err() {
         // 线程已经退出 (例如找不到缓存目录), 下次请求时不再重复尝试
         debug!("音频文件头读取线程不可用");
+    }
+}
+
+pub fn shutdown() {
+    if let Ok(mut guard) = SENDER.lock() {
+        *guard = None;
+    }
+    let handle = WORKER_HANDLE.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
     }
 }
 
@@ -726,5 +751,24 @@ mod tests {
         dir.write("5-999-..uc", &flac_header(48_000, 24, 0));
         assert_eq!(find_cache_file(&dir.0, 5, "."), None);
         assert_eq!(find_cache_file(&dir.0, 5, &"g".repeat(32)), None);
+    }
+
+    #[test]
+    fn recv_latest_coalesces_queued_requests_to_newest() {
+        let (tx, rx) = mpsc::channel();
+        for seq in 1..=5 {
+            tx.send(AudioHeaderRequest {
+                seq,
+                stream: seq,
+                ncm_id: seq * 10,
+                md5: MD5.to_string(),
+                duration_ms: None,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let latest = recv_latest(&rx).unwrap();
+        assert_eq!(latest.seq, 5);
+        assert!(recv_latest(&rx).is_none());
     }
 }

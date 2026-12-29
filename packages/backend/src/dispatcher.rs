@@ -14,7 +14,6 @@ use std::{
 use tracing::{
     debug,
     error,
-    warn,
 };
 
 use crate::{
@@ -39,13 +38,17 @@ type Envelope = (AppMessage, Stamp);
 
 static GLOBAL_SENDER: LazyLock<Mutex<Option<Sender<Envelope>>>> =
     LazyLock::new(|| Mutex::new(None));
+static WORKER_HANDLE: LazyLock<Mutex<Option<thread::JoinHandle<()>>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 pub fn init() {
+    // Serialize teardown before re-init so an old smtc-window never overlaps with a new one.
+    shutdown();
     let (tx, rx) = mpsc::channel();
 
     discord::init();
 
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("dispatcher-thread".into())
         .spawn(move || {
             run_dispatcher_loop(&rx);
@@ -55,19 +58,24 @@ pub fn init() {
     if let Ok(mut guard) = GLOBAL_SENDER.lock() {
         *guard = Some(tx);
     }
+    if let Ok(mut guard) = WORKER_HANDLE.lock() {
+        *guard = Some(handle);
+    }
 }
 
 pub fn shutdown() {
     if let Ok(mut guard) = GLOBAL_SENDER.lock() {
-        if let Some(tx) = guard.as_ref() {
+        if let Some(tx) = guard.take() {
             if let Err(e) = tx.send((AppMessage::Shutdown, Stamp::now())) {
                 error!("发送关闭信号失败: {e}");
             }
         } else {
-            warn!("尝试关闭，但 Dispatcher 未初始化");
+            debug!("尝试关闭，但 Dispatcher 未初始化");
         }
-        // 清空发送端, 避免重建后对已销毁的接收端发消息
-        *guard = None;
+    }
+    let handle = WORKER_HANDLE.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
     }
 }
 
@@ -231,7 +239,8 @@ fn run_dispatcher_loop(rx: &Receiver<Envelope>) {
             AppMessage::DisableDiscord => discord::disable(),
             AppMessage::DiscordConfig(cfg) => discord::update_config(cfg),
             AppMessage::Shutdown => {
-                discord::disable();
+                discord::shutdown();
+                audio_header::shutdown();
                 smtc_manager.shutdown();
                 break;
             }
