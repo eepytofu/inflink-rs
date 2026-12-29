@@ -103,8 +103,16 @@ export namespace v3 {
 		resourceName?: string;
 		resourceArtists?: Artist[];
 		resourceCoverUrl?: string;
-		resourceType?: "track" | "song" | "voice" | "localTrack" | string;
+		resourceType?:
+			| "track"
+			| "song"
+			| "voice"
+			| "downloadVoice"
+			| "localVoice"
+			| "localTrack"
+			| string;
 		curTrack?: CurTrack | null;
+		curVoice?: CurrentVoice | null;
 		playingState?: PlayState;
 		playingMode?: PlayMode;
 		playingVolume?: number; // 0-1
@@ -113,11 +121,12 @@ export namespace v3 {
 	}
 
 	export interface CurrentVoice {
-		id: string;
-		name: string;
-		coverUrl: string;
+		id?: string | number;
+		name?: string;
+		coverUrl?: string;
 		/** 单位毫秒 */
-		duration: number;
+		duration?: number;
+		artists?: Artist[];
 		radio?: {
 			name?: string;
 		};
@@ -399,7 +408,7 @@ export namespace v2 {
 		id: number | string;
 		name: string;
 		artists: Artist[];
-		album: Album;
+		album?: Album | null;
 		duration: number; // 毫秒
 		alias: string[]; // 歌曲后缀，说明原曲之类的
 		programId?: number; // 适用于播客的ID

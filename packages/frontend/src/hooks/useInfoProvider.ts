@@ -63,7 +63,10 @@ export function useInfoProvider(version: NcmVersionInfo | null): AdapterState {
 					return;
 				}
 
-				if (didUnmount) return;
+				if (didUnmount) {
+					adapter.dispose();
+					return;
+				}
 
 				setAdapterState({
 					adapter: adapter,

@@ -20,6 +20,7 @@ import type {
 import {
 	CoverManager,
 	isSameSong,
+	isSameTrackDurationFill,
 	type TypedEventListenerOrEventListenerObject,
 	TypedEventTarget,
 	throttle,
@@ -206,12 +207,20 @@ export abstract class BaseNcmAdapter
 			return;
 		}
 
-		const isNewSong = !isSameSong(currentSongInfo, this.currentSong);
+		const isNewSong =
+			!isSameSong(currentSongInfo, this.currentSong) &&
+			!isSameTrackDurationFill(currentSongInfo, this.currentSong);
 
 		const currentCoverUrl = currentSongInfo.cover?.url;
 		const isCoverChanged = currentCoverUrl !== this.lastDispatchedCoverUrl;
 
-		const duration = currentSongInfo.duration ?? 0;
+		const rawDuration = currentSongInfo.duration;
+		const duration =
+			typeof rawDuration === "number" &&
+			Number.isFinite(rawDuration) &&
+			rawDuration > 0
+				? rawDuration
+				: 0;
 		const durationReady = this.musicDuration === 0 && duration > 0;
 
 		if (isNewSong || isCoverChanged || durationReady) {
@@ -253,8 +262,12 @@ export abstract class BaseNcmAdapter
 			this.coverManager
 				.getCover(currentSongInfo, this.resolutionSetting)
 				.then((result) => {
-					// 按播放序号认领：A→B→A 时，第一次 A 的封面不能贴到第二次 A 上
-					if (seq === this.trackSeq) {
+					// 按播放序号与封面 URL 认领：A→B→A 时旧封面不能贴到新播放上，
+					// 无 URL 时的同步微任务也不能覆盖同 tick 内随后到达的真实封面
+					if (
+						seq === this.trackSeq &&
+						result.songInfo.cover?.url === this.currentSong?.cover?.url
+					) {
 						this.trackCover = { seq, cover: result.cover };
 						this.internal.dispatch("cover", this.trackCover);
 					}

@@ -287,6 +287,10 @@ interface HeaderSpecs {
 	bitDepth?: number | undefined;
 }
 
+function isVoiceResourceType(type: string | undefined): boolean {
+	return type === "voice" || type === "downloadVoice" || type === "localVoice";
+}
+
 interface HeaderProbe {
 	key: string;
 	/** 这个音频流的编号 */
@@ -296,6 +300,8 @@ interface HeaderProbe {
 	durationMs: number | undefined;
 	/** 已经请求过几次 */
 	attempts: number;
+	/** 探测开始时间戳，用于按耗时而非绝对播放位置安排重试 */
+	startedAt: number;
 }
 
 /** 音频地址请求还没回来时，在这次播放的前几个进度事件里重读 */
@@ -611,40 +617,50 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		const state = this.reduxStore?.getState();
 		const playingInfo = state?.playing;
 
-		if (playingInfo?.resourceType === "voice") {
-			const vinylInfo = state?.["page:vinylPage"];
-			const currentVoice = vinylInfo?.currentVoice;
+		if (isVoiceResourceType(playingInfo?.resourceType)) {
+			const vinylVoice = state?.["page:vinylPage"]?.currentVoice;
+			const matchingVinylVoice =
+				vinylVoice &&
+				playingInfo?.onlineResourceId &&
+				String(vinylVoice.id) === String(playingInfo.onlineResourceId)
+					? vinylVoice
+					: null;
+			const voice = matchingVinylVoice ?? playingInfo?.curVoice ?? null;
 
-			if (
-				!currentVoice ||
-				String(currentVoice.id) !== String(playingInfo.onlineResourceId)
-			) {
+			if (!voice) {
 				throw new InconsistentStateError(
 					"播客信息尚未同步 (page:vinylPage 与 playing state 不一致)",
 				);
 			}
 
-			const voiceId = parseInt(currentVoice.id, 10);
-			if (Number.isNaN(voiceId) || voiceId === 0) {
+			const parsedId = parseInt(String(voice.id ?? ""), 10);
+			const voiceId = Number.isNaN(parsedId) || parsedId < 0 ? 0 : parsedId;
+			if (voiceId === 0 && !playingInfo?.resourceTrackId && !voice.name) {
 				return null;
 			}
 
-			let duration = 0;
-			if (typeof currentVoice.duration === "number") {
-				duration = currentVoice.duration;
-			}
+			const duration =
+				typeof voice.duration === "number" && voice.duration > 0
+					? voice.duration
+					: undefined;
+			const coverUrl = voice.coverUrl || playingInfo?.resourceCoverUrl || "";
+			const authorName =
+				voice.track?.artists?.map((v) => v.name).join(" / ") ||
+				voice.artists?.map((v) => v.name).join(" / ") ||
+				playingInfo?.resourceArtists?.map((v) => v.name).join(" / ") ||
+				"未知主播";
 
 			return {
-				songName: currentVoice.name || "未知播客",
-				authorName:
-					currentVoice.track?.artists?.map((v) => v.name).join(" / ") ||
-					"未知主播",
-				albumName: currentVoice.radio?.name || "未知播单",
-				cover: currentVoice.coverUrl ? { url: currentVoice.coverUrl } : null,
+				songName: voice.name || playingInfo?.resourceName || "未知播客",
+				authorName,
+				albumName: voice.radio?.name || "未知播单",
+				cover: coverUrl ? { url: coverUrl } : null,
 				ncmId: voiceId,
-				duration: duration > 0 ? duration : undefined,
+				duration,
 				type: "podcast",
-				trackId: String(playingInfo.resourceTrackId || currentVoice.id),
+				trackId:
+					String(playingInfo?.resourceTrackId || voice.id || voiceId || "") ||
+					undefined,
 			};
 		}
 
@@ -702,7 +718,11 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 	private refreshAudioInfo(): void {
 		const playingInfo = this.reduxStore?.getState().playing;
 		const trackId = playingInfo ? resolveTrackId(playingInfo) : null;
-		if (!playingInfo || !trackId || playingInfo.resourceType === "voice") {
+		if (
+			!playingInfo ||
+			!trackId ||
+			isVoiceResourceType(playingInfo.resourceType)
+		) {
 			this.streamInfoRetries = 0;
 			this.headerProbe = null;
 			this.updateAudioInfo(null);
@@ -735,6 +755,7 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 							md5,
 							durationMs: positiveInteger(stream.time),
 							attempts: 0,
+							startedAt: Date.now(),
 						}
 					: null;
 		}
@@ -760,11 +781,11 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		});
 	}
 
-	private retryAudioHeader(currentMs: number): void {
+	private retryAudioHeader(): void {
 		const probe = this.headerProbe;
 		if (!probe || this.headerCache.has(probe.key)) return;
 		const dueAt = HEADER_RETRY_AT_MS[probe.attempts - 1];
-		if (dueAt !== undefined && currentMs >= dueAt) {
+		if (dueAt !== undefined && Date.now() - probe.startedAt >= dueAt) {
 			this.requestAudioHeader();
 		}
 	}
@@ -773,6 +794,7 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		const probe = this.headerProbe;
 		if (probe && !this.headerCache.has(probe.key)) {
 			probe.attempts = 0;
+			probe.startedAt = Date.now();
 			this.requestAudioHeader();
 		}
 	}
@@ -908,32 +930,45 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 		const currentRawTrackId = playingInfo.resourceTrackId;
 		const trackChanged =
 			Boolean(currentRawTrackId) && currentRawTrackId !== this.lastTrackId;
+		const currentCoverUrl = playingInfo.resourceCoverUrl || undefined;
+		const coverChanged =
+			!trackChanged &&
+			Boolean(currentCoverUrl) &&
+			currentCoverUrl !== this.lastDispatchedCoverUrl;
+		const currentDuration = isVoiceResourceType(playingInfo.resourceType)
+			? (state["page:vinylPage"]?.currentVoice?.duration ??
+				playingInfo.curVoice?.duration)
+			: playingInfo.curTrack?.duration;
 		const durationReady =
 			!trackChanged &&
 			this.musicDuration === 0 &&
-			typeof playingInfo.curTrack?.duration === "number" &&
-			playingInfo.curTrack.duration > 0;
+			typeof currentDuration === "number" &&
+			currentDuration > 0;
 
-		if (trackChanged || durationReady) {
-			let songInfo: SongInfo | null;
+		if (trackChanged || coverChanged || durationReady) {
+			let songInfo: SongInfo | null = null;
+			let inconsistent = false;
 			try {
 				songInfo = this.getCurrentSongInfo();
 			} catch (e) {
 				if (e instanceof InconsistentStateError) {
-					return;
+					inconsistent = true;
+				} else {
+					throw e;
 				}
-				throw e;
 			}
 
-			if (trackChanged) {
-				this.lastTrackId = currentRawTrackId ?? null;
-			}
+			if (!inconsistent) {
+				if (trackChanged) {
+					this.lastTrackId = currentRawTrackId ?? null;
+				}
 
-			this.processSongInfoChange(songInfo);
+				this.processSongInfoChange(songInfo);
 
-			if (trackChanged && !this.hasRestoredInitialState) {
-				this.hasRestoredInitialState = true;
-				this.restoreLastPlaybackState();
+				if (trackChanged && !this.hasRestoredInitialState) {
+					this.hasRestoredInitialState = true;
+					this.restoreLastPlaybackState();
+				}
 			}
 		}
 
@@ -1031,7 +1066,7 @@ export class V3NcmAdapter extends BaseNcmAdapter {
 				this.reportAudioUnavailable();
 			}
 		} else {
-			this.retryAudioHeader(e.detail.currentMs);
+			this.retryAudioHeader();
 		}
 
 		if (this.ignoreNextZeroProgressEvent && e.detail.currentMs === 0) {

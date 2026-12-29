@@ -1,4 +1,4 @@
-import type { AudioDataInfo, PlaybackStatus } from "@/types/api";
+import type { PlaybackStatus } from "@/types/api";
 import type { EventMap, EventName } from "@/types/ncm";
 import type { OrpheusCommand } from "../types/global";
 import logger from "./logger";
@@ -8,7 +8,6 @@ export interface ParsedEventMap {
 	playStateChange: CustomEvent<PlaybackStatus>;
 	progressUpdate: CustomEvent<ProgressPayload>;
 	seekUpdate: CustomEvent<ProgressPayload>;
-	audioDataUpdate: CustomEvent<AudioDataInfo>;
 }
 
 const NcmPlayState = {
@@ -154,24 +153,6 @@ export class NcmEventAdapter extends TypedEventTarget<ParsedEventMap> {
 		if (typeof position === "number") {
 			const positionInMs = Math.floor(position * 1000);
 			this.dispatch("seekUpdate", { currentMs: positionInMs, playId });
-		}
-	};
-
-	public subscribeAudioData(): void {
-		this.subscribe("AudioData", this.onRawAudioData);
-	}
-
-	public unsubscribeAudioData(): void {
-		this.unsubscribe("AudioData", this.onRawAudioData);
-	}
-
-	// 格式: [{ data: ArrayBuffer, pts: number }]
-	private readonly onRawAudioData = (payload: AudioDataInfo): void => {
-		if (payload && payload.data instanceof ArrayBuffer) {
-			this.dispatch("audioDataUpdate", {
-				data: payload.data,
-				pts: payload.pts,
-			});
 		}
 	};
 

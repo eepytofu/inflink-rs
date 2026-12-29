@@ -338,6 +338,14 @@ export class V2NcmAdapter extends BaseNcmAdapter {
 			return undefined;
 		};
 
+		const nonZeroTrackId = (
+			value: string | number | null | undefined,
+		): string | undefined => {
+			if (value === null || value === undefined) return undefined;
+			const str = String(value).trim();
+			return str && str !== "0" ? str : undefined;
+		};
+
 		if (typeof songData.id === "string") {
 			const lrcid = trackObject?.from?.lrcid;
 			const ncmId = typeof lrcid === "number" && lrcid > 0 ? lrcid : 0;
@@ -347,11 +355,14 @@ export class V2NcmAdapter extends BaseNcmAdapter {
 				authorName:
 					songData.artists?.map((v) => v.name).join(" / ") || "未知作者",
 				albumName: songData.album?.name || "未知专辑",
-				cover: songData.album.picUrl ? { url: songData.album.picUrl } : null,
+				cover: songData.album?.picUrl ? { url: songData.album.picUrl } : null,
 				ncmId: ncmId,
 				duration: getDuration(),
 				type: "local",
-				trackId: songData.id || trackObject?.uiOpts?.playId || undefined,
+				trackId:
+					nonZeroTrackId(songData.id) ??
+					nonZeroTrackId(trackObject?.uiOpts?.playId) ??
+					(ncmId > 0 ? String(ncmId) : undefined),
 			};
 		}
 
@@ -399,7 +410,7 @@ export class V2NcmAdapter extends BaseNcmAdapter {
 			albumId: parseCatalogId(songData.album?.id),
 			alias: songData.alias?.length ? songData.alias : undefined,
 			type: "song",
-			trackId: String(songData.id),
+			trackId: nonZeroTrackId(songData.id),
 		};
 	}
 

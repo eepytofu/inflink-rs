@@ -374,12 +374,14 @@ class NativeBackend {
 	}
 
 	public updatePlayState(status: PlaybackStatus) {
+		if (!this.isActive) return;
 		this.dispatch("UpdatePlayState", { status });
 	}
 
 	public updateTimeline(
 		timeline: TimelineInfo & { seq: number; reason: TimelineReason },
 	) {
+		if (!this.isActive) return;
 		this.dispatch("UpdateTimeline", {
 			currentTime: timeline.currentTime,
 			totalTime: timeline.totalTime,
@@ -392,6 +394,7 @@ class NativeBackend {
 		isShuffling: boolean;
 		repeatMode: RepeatMode;
 	}) {
+		if (!this.isActive) return;
 		this.dispatch("UpdatePlayMode", playMode);
 	}
 }

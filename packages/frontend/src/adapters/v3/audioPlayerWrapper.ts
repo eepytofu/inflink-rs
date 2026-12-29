@@ -131,14 +131,6 @@ export class AudioPlayerWrapper {
 	}
 
 	/**
-	 * 设置网易云内置的 SMTC 是否启用
-	 * @param enabled 是否启用
-	 */
-	public setSmtcEnabled(enabled: boolean): void {
-		this.audioPlayer.setSMTCEnable?.(enabled);
-	}
-
-	/**
 	 * 检查是否支持控制 SMTC
 	 * @returns 如果客户端支持 SMTC 则返回 true
 	 */

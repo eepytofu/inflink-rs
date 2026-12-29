@@ -171,12 +171,6 @@ export function useBackendConnection(adapterState: AdapterState) {
 			nativeBackend.disableSmtcSession();
 		}
 
-		if (discordEnabled) {
-			nativeBackend.enableDiscordRpc();
-		} else {
-			nativeBackend.disableDiscordRpc();
-		}
-
 		nativeBackend.updateDiscordConfig({
 			showWhenPaused: discordShowPaused,
 			displayMode: discordDisplayMode,
@@ -186,6 +180,12 @@ export function useBackendConnection(adapterState: AdapterState) {
 			showTranslation: discordShowTranslation,
 			links: discordLinks,
 		});
+
+		if (discordEnabled) {
+			nativeBackend.enableDiscordRpc();
+		} else {
+			nativeBackend.disableDiscordRpc();
+		}
 	}, [
 		shouldConnect,
 		smtcEnabled,

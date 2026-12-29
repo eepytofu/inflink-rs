@@ -37,16 +37,19 @@ export default function App() {
 	return (
 		<Provider>
 			<div data-theme={ncmThemeMode} className={styles.appWrapper}>
-				<Main />
+				<Main ncmThemeMode={ncmThemeMode} />
 			</div>
 		</Provider>
 	);
 }
 
-function Main() {
+function Main({
+	ncmThemeMode,
+}: {
+	ncmThemeMode: ReturnType<typeof useNcmTheme>;
+}) {
 	const t = useT();
 	const ncmVersion = useNcmVersion();
-	const ncmThemeMode = useNcmTheme();
 	const adapterState = useInfoProvider(ncmVersion);
 	const { adapter, status, error } = adapterState;
 
