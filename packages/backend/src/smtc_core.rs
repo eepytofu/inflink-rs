@@ -8,7 +8,7 @@ use cef_safe::{
     CefResult,
     CefV8Context,
     CefV8Value,
-    renderer_post_task_in_v8_ctx,
+    renderer_post_task,
 };
 use serde::Serialize;
 use tracing::{
@@ -204,29 +204,41 @@ fn dispatch_event(event: &SmtcEvent) {
         }
     };
 
-    let maybe_v8_ctx = if let Ok(guard) = GLOBAL_CALLBACK.lock() {
-        guard.as_ref().map(|cb| cb.v8_context.clone())
+    let has_callback = if let Ok(guard) = GLOBAL_CALLBACK.lock() {
+        guard.is_some()
     } else {
         error!("SMTC 事件回调锁毒化");
         return;
     };
 
-    if let Some(v8_ctx) = maybe_v8_ctx {
-        let post_result = renderer_post_task_in_v8_ctx(v8_ctx, move || {
-            let Ok(guard) = GLOBAL_CALLBACK.lock() else {
-                error!("SMTC 事件回调锁在任务中毒化");
+    if has_callback {
+        // Keep all CefV8Context/CefV8Value clones and drops strictly on TID_RENDERER, and drop
+        // the mutex guard before invoking JS so re-entrant FFI calls cannot deadlock.
+        let post_result = renderer_post_task(move || {
+            let callback = {
+                let Ok(guard) = GLOBAL_CALLBACK.lock() else {
+                    error!("SMTC 事件回调锁在任务中毒化");
+                    return;
+                };
+                guard
+                    .as_ref()
+                    .map(|cb| (cb.v8_context.clone(), cb.v8_function.clone()))
+            };
+
+            let Some((v8_context, v8_function)) = callback else {
+                warn!("回调任务执行时，回调函数已不存在");
                 return;
             };
 
-            if let Some(cb) = guard.as_ref() {
-                if !cb.v8_context.is_valid() || !cb.v8_function.is_valid() {
-                    warn!("试图派发 SMTC 事件，但 V8 上下文或回调函数已失效");
+            let entered = v8_context.with_entered(|| {
+                if !v8_function.is_valid() {
+                    warn!("试图派发 SMTC 事件，但回调函数已失效");
                     return;
                 }
 
                 match CefV8Value::try_from_str(&event_json) {
                     Ok(arg) => {
-                        if let Err(e) = cb.v8_function.execute_function(None, vec![arg]) {
+                        if let Err(e) = v8_function.execute_function(None, vec![arg]) {
                             error!("JS 回调函数执行失败: {e:?}");
                         }
                     }
@@ -234,8 +246,10 @@ fn dispatch_event(event: &SmtcEvent) {
                         error!("创建 V8 字符串参数失败: {e:?}");
                     }
                 }
-            } else {
-                warn!("回调任务执行时，回调函数已不存在");
+            });
+
+            if entered.is_none() {
+                warn!("试图派发 SMTC 事件，但 V8 上下文已失效");
             }
         });
 

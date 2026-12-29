@@ -17,6 +17,16 @@ use crate::{
 pub type CefV8Value = CefRefPtr<cef_sys::_cef_v8value_t>;
 pub type CefV8Context = CefRefPtr<cef_sys::_cef_v8context_t>;
 
+struct V8ContextScope<'a>(&'a CefV8Context);
+
+impl Drop for V8ContextScope<'_> {
+    fn drop(&mut self) {
+        if let Some(exit_func) = self.0.exit {
+            unsafe { exit_func(self.0.as_raw()) };
+        }
+    }
+}
+
 impl CefV8Context {
     /// 检查该 V8 上下文是否仍然有效
     #[must_use]
@@ -27,6 +37,24 @@ impl CefV8Context {
     /// 获取当前 V8 的上下文
     pub fn current() -> CefResult<Self> {
         unsafe { Self::from_raw(cef_sys::cef_v8context_get_current_context()) }
+            .map_err(|_| CefError::NoCurrentV8Context)
+    }
+
+    /// Enters this V8 context for the duration of `f`, skipping execution if the context is
+    /// invalid or `enter()` fails.
+    pub fn with_entered<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if !self.is_valid() {
+            return None;
+        }
+        let entered = unsafe {
+            self.enter
+                .is_some_and(|enter_func| enter_func(self.as_raw()) == 1)
+        };
+        if !entered {
+            return None;
+        }
+        let _scope = V8ContextScope(self);
+        Some(f())
     }
 }
 

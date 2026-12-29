@@ -4,7 +4,6 @@ use std::{
         AssertUnwindSafe,
         catch_unwind,
     },
-    ptr::NonNull,
     sync::atomic::{
         AtomicUsize,
         Ordering,
@@ -18,6 +17,7 @@ use cef_sys::{
 };
 
 use crate::{
+    base::CefRefPtr,
     error::{
         CefError,
         CefResult,
@@ -32,8 +32,8 @@ struct RustClosureTask {
     cef_task: _cef_task_t,
     /// 需要在 CEF 线程上执行的闭包
     closure: Option<Box<dyn FnOnce() + Send + 'static>>,
-    /// 任务执行时需要进入的 V8 上下文
-    v8_context: CefV8Context,
+    /// 任务执行时需要进入的 V8 上下文（可选；为 `None` 时由闭包自行在渲染线程获取并进入）
+    v8_context: Option<CefV8Context>,
     /// 手动实现的原子引用计数
     ref_count: AtomicUsize,
 }
@@ -43,7 +43,6 @@ mod internal_logic {
         _cef_base_ref_counted_t,
         _cef_task_t,
         AssertUnwindSafe,
-        NonNull,
         Ordering,
         RustClosureTask,
         catch_unwind,
@@ -52,24 +51,16 @@ mod internal_logic {
     pub(super) unsafe fn execute_rust_closure(task: *mut _cef_task_t) {
         let rust_task = unsafe { &mut *task.cast::<RustClosureTask>() };
 
-        let v8_context_ptr = rust_task.v8_context.as_raw();
-        let entered_context = unsafe {
-            NonNull::new(v8_context_ptr)
-                .and_then(|ctx_ptr| (*ctx_ptr.as_ptr()).enter)
-                .is_some_and(|enter_func| {
-                    enter_func(v8_context_ptr);
-                    true
-                })
-        };
-
         if let Some(closure) = rust_task.closure.take() {
-            // 使用 AssertUnwindSafe 是因为在 FFI 边界捕获 panic 是安全的
-            // 这里只是为了保证下面清理代码的执行
-            let _ = catch_unwind(AssertUnwindSafe(closure));
-        }
-
-        if entered_context && let Some(exit_func) = (unsafe { *v8_context_ptr }).exit {
-            unsafe { exit_func(v8_context_ptr) };
+            // 使用 AssertUnwindSafe 是因为在 FFI 边界捕获 panic 是安全的；
+            // V8ContextScope 的 Drop 在 catch_unwind 内执行，保证 enter/exit 成对调用。
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(v8_context) = &rust_task.v8_context {
+                    let _ = v8_context.with_entered(closure);
+                } else {
+                    closure();
+                }
+            }));
         }
     }
 
@@ -102,6 +93,58 @@ mod internal_logic {
 
 cef_ref_counted_vtable!(internal_logic, execute_rust_closure, (task: *mut _cef_task_t) -> ());
 
+fn post_renderer_task<F>(v8_context: Option<CefV8Context>, f: F) -> CefResult<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let task_runner = unsafe {
+        CefRefPtr::from_raw(cef_sys::cef_task_runner_get_for_thread(
+            cef_thread_id_t_TID_RENDERER,
+        ))
+    }
+    .map_err(|_| CefError::TaskPostFailed)?;
+
+    let Some(post_task_func) = task_runner.post_task else {
+        return Err(CefError::TaskPostFailed);
+    };
+
+    let rust_task = Box::new(RustClosureTask {
+        cef_task: _cef_task_t {
+            base: _cef_base_ref_counted_t {
+                size: size_of::<RustClosureTask>(),
+                add_ref: Some(base_add_ref),
+                release: Some(base_release),
+                has_one_ref: Some(base_has_one_ref),
+                has_at_least_one_ref: Some(base_has_at_least_one_ref),
+            },
+            execute: Some(execute_rust_closure),
+        },
+        closure: Some(Box::new(f)),
+        v8_context,
+        ref_count: AtomicUsize::new(1),
+    });
+
+    let task_ptr = Box::into_raw(rust_task);
+
+    // CEF C API consumes the caller's reference on `task_ptr` even when `post_task` returns 0,
+    // releasing it via `base_release`, so never call `Box::from_raw(task_ptr)` on failure.
+    let success = unsafe { post_task_func(task_runner.as_raw(), task_ptr.cast()) == 1 };
+    if success {
+        Ok(())
+    } else {
+        Err(CefError::TaskPostFailed)
+    }
+}
+
+/// Posts a closure onto CEF's renderer thread (`TID_RENDERER`) without requiring the caller to hold
+/// or drop a `CefV8Context` off-thread.
+pub fn renderer_post_task<F>(f: F) -> CefResult<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    post_renderer_task(None, f)
+}
+
 /// 将一个 Rust 闭包作为提交到 CEF 的渲染线程，并在指定的 V8 上下文中执行
 ///
 /// # Parameters
@@ -133,39 +176,5 @@ pub fn renderer_post_task_in_v8_ctx<F>(v8_context: CefV8Context, f: F) -> CefRes
 where
     F: FnOnce() + Send + 'static,
 {
-    unsafe {
-        let task_runner_ptr = cef_sys::cef_task_runner_get_for_thread(cef_thread_id_t_TID_RENDERER);
-        if task_runner_ptr.is_null() {
-            return Err(CefError::TaskPostFailed);
-        }
-
-        let rust_task = Box::new(RustClosureTask {
-            cef_task: _cef_task_t {
-                base: _cef_base_ref_counted_t {
-                    size: size_of::<RustClosureTask>(),
-                    add_ref: Some(base_add_ref),
-                    release: Some(base_release),
-                    has_one_ref: Some(base_has_one_ref),
-                    has_at_least_one_ref: Some(base_has_at_least_one_ref),
-                },
-                execute: Some(execute_rust_closure),
-            },
-            closure: Some(Box::new(f)),
-            v8_context,
-            ref_count: AtomicUsize::new(1),
-        });
-
-        let task_ptr = Box::into_raw(rust_task);
-
-        let success = (*task_runner_ptr)
-            .post_task
-            .is_some_and(|post_task_func| post_task_func(task_runner_ptr, task_ptr.cast()) == 1);
-
-        if success {
-            Ok(())
-        } else {
-            drop(Box::from_raw(task_ptr));
-            Err(CefError::TaskPostFailed)
-        }
-    }
+    post_renderer_task(Some(v8_context), f)
 }

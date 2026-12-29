@@ -2,7 +2,7 @@
 //!
 //! 前端调用 `inflink.dispatchWithArrayBuffer(commandJson, size, callback)`: 原生分配
 //! `size` 字节的缓冲区, 交给 JS 回调直接填写, 回调返回后读回内容, 并在**同一次调用里**
-//! 把它挂到 `commandJson` 对应的那条命令上。目前只有 `UpdateMetadata` 会用到这段字节
+//! 把它挂到 `commandJson` 对应的那条命令上。目前只有 `UpdateCover` 会用到这段字节
 //! (封面), 别的命令收到字节会被 `dispatcher` 拒绝。
 //!
 //! 命令与字节在同一个参数表里到达, 因此二者不可能错配 —— 不需要关联键(token), 也没有

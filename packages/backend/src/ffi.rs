@@ -117,6 +117,10 @@ pub unsafe extern "C" fn terminate(_args: *mut *mut c_void) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn registerEventCallback(args: *mut *mut c_void) -> *mut c_char {
     safe_call(|| {
+        if args.is_null() {
+            error!("registerEventCallback 收到了空指针");
+            return ptr::null_mut();
+        }
         let v8_func_ptr = unsafe { *args.cast::<*mut cef_safe::cef_sys::_cef_v8value_t>() };
         if !v8_func_ptr.is_null() {
             match unsafe { cef_safe::CefV8Value::from_raw(v8_func_ptr) } {
@@ -156,6 +160,10 @@ pub unsafe extern "C" fn dispatch(args: *mut *mut c_void) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn registerLogger(args: *mut *mut c_void) -> *mut c_char {
     safe_call(|| {
+        if args.is_null() {
+            error!("registerLogger 收到了空指针");
+            return ptr::null_mut();
+        }
         let v8_func_ptr = unsafe { *args.cast::<*mut cef_safe::cef_sys::_cef_v8value_t>() };
         if !v8_func_ptr.is_null() {
             match unsafe { cef_safe::CefV8Value::from_raw(v8_func_ptr) } {

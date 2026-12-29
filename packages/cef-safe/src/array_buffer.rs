@@ -159,9 +159,12 @@ impl LeaseHandle {
 
 impl Drop for LeaseHandle {
     fn drop(&mut self) {
-        let lease = unsafe { self.ptr.as_mut() };
-        if let Some(release) = lease.callback.base.release {
-            unsafe { release(&raw mut lease.callback.base) };
+        let ptr = self.ptr.as_ptr();
+        // Project through raw pointers rather than `&mut BufferLease` so we never alias CEF's
+        // shared handle or keep a live `&mut` across `Box::from_raw` in `base_release`.
+        let release = unsafe { (*ptr).callback.base.release };
+        if let Some(release) = release {
+            unsafe { release(&raw mut (*ptr).callback.base) };
         }
     }
 }
@@ -185,8 +188,9 @@ pub struct ArrayBufferOutcome {
 /// [`ExternalArrayBuffer::finish`] 冻结它为止。
 pub struct ExternalArrayBuffer {
     value: CefV8Value,
-    /// 缓冲区本体; 收尾 (或 `Drop`) 之后为 `None`
-    buffer: Option<Box<[u8]>>,
+    /// Backing buffer held as raw pointer + length while shared with JS so we never assert
+    /// `Box<[u8]>` `noalias` provenance across V8 mutations; `None` after `take()`.
+    buffer: Option<(NonNull<u8>, usize)>,
     lease: LeaseHandle,
 }
 
@@ -205,12 +209,14 @@ impl ExternalArrayBuffer {
             return Err(CefError::V8ValueCreationFailed("array buffer: 长度为 0"));
         }
 
-        let mut buffer = vec![0_u8; size].into_boxed_slice();
+        let raw_slice = Box::into_raw(vec![0_u8; size].into_boxed_slice());
+        // Safety: Box::into_raw always yields a non-null pointer.
+        let data_ptr = unsafe { NonNull::new_unchecked(raw_slice.cast::<u8>()) };
         let lease = LeaseHandle::new();
 
         let array_buffer_ptr = unsafe {
             cef_sys::cef_v8value_create_array_buffer(
-                buffer.as_mut_ptr().cast::<c_void>(),
+                data_ptr.as_ptr().cast::<c_void>(),
                 size,
                 &raw mut (*lease.ptr.as_ptr()).callback,
             )
@@ -218,12 +224,14 @@ impl ExternalArrayBuffer {
 
         // 创建失败时无法确认 CEF 是否接管了交出去的引用; `lease` 在本函数返回时被
         // 释放, 它的 `Drop` 会按引用计数决定释放还是泄漏 (见 `LeaseHandle` 的注释)。
-        let value = unsafe { CefV8Value::from_raw(array_buffer_ptr) }
-            .map_err(|_| CefError::V8ValueCreationFailed("array buffer"))?;
+        let Ok(value) = (unsafe { CefV8Value::from_raw(array_buffer_ptr) }) else {
+            drop(unsafe { Box::from_raw(raw_slice) });
+            return Err(CefError::V8ValueCreationFailed("array buffer"));
+        };
 
         Ok(Self {
             value,
-            buffer: Some(buffer),
+            buffer: Some((data_ptr, size)),
             lease,
         })
     }
@@ -246,7 +254,7 @@ impl ExternalArrayBuffer {
 
     /// 取出内容并收尾; 与 `finish` 共用, 供 `Drop` 兜底
     fn take(&mut self) -> ArrayBufferOutcome {
-        let Some(buffer) = self.buffer.take() else {
+        let Some((data_ptr, len)) = self.buffer.take() else {
             return ArrayBufferOutcome {
                 bytes: Vec::new(),
                 neutered: false,
@@ -255,16 +263,15 @@ impl ExternalArrayBuffer {
         };
 
         // 先读回内容再冻结: 冻结之后这块内存就正式交还给我们了
-        let bytes = buffer.to_vec();
+        let bytes = unsafe { std::slice::from_raw_parts(data_ptr.as_ptr(), len) }.to_vec();
 
         let neutered = self.value.neuter_array_buffer();
 
         if neutered {
-            drop(buffer);
-        } else {
-            // 冻结失败时 ArrayBuffer 仍可能被 JavaScript 访问, 宁可泄漏也不能留下悬垂指针
-            std::mem::forget(buffer);
+            let raw_slice = std::ptr::slice_from_raw_parts_mut(data_ptr.as_ptr(), len);
+            drop(unsafe { Box::from_raw(raw_slice) });
         }
+        // If neutering failed, leave the allocation leaked rather than dangling JS.
 
         ArrayBufferOutcome {
             bytes,

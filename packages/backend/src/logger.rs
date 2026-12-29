@@ -89,34 +89,40 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        let maybe_context = match LOGGING_CALLBACK.lock() {
-            Ok(guard) => guard.as_ref().map(|cb| cb.v8_context.clone()),
-            Err(_) => return,
-        };
+        let has_callback = LOGGING_CALLBACK.lock().is_ok_and(|guard| guard.is_some());
 
-        if let Some(context) = maybe_context {
+        if has_callback {
             let metadata = event.metadata();
             let mut message_visitor = MessageVisitor::default();
             event.record(&mut message_visitor);
 
             let log_entry = LogEntry {
                 level: metadata.level().to_string(),
-                message: message_visitor.message,
+                message: message_visitor.into_message(),
                 target: metadata.target().to_string(),
             };
 
             if let Ok(log_json) = serde_json::to_string(&log_entry) {
-                let post_result = cef_safe::renderer_post_task_in_v8_ctx(context, move || {
-                    let Ok(guard) = LOGGING_CALLBACK.lock() else {
+                // Keep all CefV8Context/CefV8Value clones and drops strictly on TID_RENDERER, and
+                // drop the mutex guard before calling JS so re-entrant FFI calls cannot deadlock.
+                let post_result = cef_safe::renderer_post_task(move || {
+                    let callback = LOGGING_CALLBACK.lock().ok().and_then(|guard| {
+                        guard
+                            .as_ref()
+                            .map(|cb| (cb.v8_context.clone(), cb.v8_function.clone()))
+                    });
+
+                    let Some((v8_context, v8_function)) = callback else {
                         return;
                     };
 
-                    if let Some(callback) = guard.as_ref() {
+                    let _ = v8_context.with_entered(|| {
+                        if !v8_function.is_valid() {
+                            return;
+                        }
                         match cef_safe::CefV8Value::try_from_str(&log_json) {
                             Ok(arg) => {
-                                if let Err(e) =
-                                    callback.v8_function.execute_function(None, vec![arg])
-                                {
+                                if let Err(e) = v8_function.execute_function(None, vec![arg]) {
                                     eprintln!("[InfLink-rs] JS 日志回调执行失败: {e}");
                                 }
                             }
@@ -124,7 +130,7 @@ where
                                 eprintln!("[InfLink-rs] 创建 V8 字符串失败: {e}");
                             }
                         }
-                    }
+                    });
                 });
 
                 if let Err(e) = post_result {
@@ -137,29 +143,39 @@ where
 
 #[derive(Default)]
 struct MessageVisitor {
-    message: String,
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl MessageVisitor {
+    fn into_message(self) -> String {
+        let mut parts = Vec::with_capacity(usize::from(self.message.is_some()) + self.fields.len());
+        if let Some(msg) = self.message {
+            parts.push(msg);
+        }
+        parts.extend(self.fields);
+        parts.join(" ")
+    }
 }
 
 impl tracing::field::Visit for MessageVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            self.message = format!("{value:?}");
+            self.message = Some(format!("{value:?}"));
         } else {
-            if !self.message.is_empty() {
-                self.message.push(' ');
-            }
-            let _ = write!(&mut self.message, "{}={:?}", field.name(), value);
+            let mut item = String::new();
+            let _ = write!(&mut item, "{}={:?}", field.name(), value);
+            self.fields.push(item);
         }
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
-            self.message = value.to_string();
+            self.message = Some(value.to_string());
         } else {
-            if !self.message.is_empty() {
-                self.message.push(' ');
-            }
-            let _ = write!(&mut self.message, "{}={}", field.name(), value);
+            let mut item = String::new();
+            let _ = write!(&mut item, "{}={}", field.name(), value);
+            self.fields.push(item);
         }
     }
 }
@@ -289,5 +305,43 @@ pub fn clear_callback() {
         && guard.is_some()
     {
         *guard = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tracing::Subscriber;
+    use tracing_subscriber::Layer;
+
+    use super::*;
+
+    struct CaptureLayer(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = MessageVisitor::default();
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(visitor.into_message());
+        }
+    }
+
+    #[test]
+    fn message_visitor_keeps_fields_recorded_before_message() {
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let sub = tracing_subscriber::registry().with(CaptureLayer(collected.clone()));
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(pipe_id = 3, reason = "closed", "Discord closed pipe");
+        });
+        let logged = collected.lock().unwrap().clone();
+        assert_eq!(logged.len(), 1);
+        assert!(logged[0].contains("Discord closed pipe"));
+        assert!(logged[0].contains("pipe_id=3"));
+        assert!(logged[0].contains("reason=closed"));
     }
 }
