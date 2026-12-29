@@ -26,7 +26,6 @@ export class CoverManager {
 		this.fetchController = controller;
 		const { signal } = controller;
 
-		// 没有超时的话，一次卡住的下载会让 songChange 永远不派发
 		let timedOut = false;
 		const timeout = window.setTimeout(() => {
 			timedOut = true;
@@ -42,7 +41,6 @@ export class CoverManager {
 			const blob = await response.blob();
 			return { songInfo, cover: { blob, url: currentCover.url } };
 		} catch (e) {
-			// 被下一首歌的请求取消时照旧抛出；超时则按下载失败处理，只带地址
 			if ((e as Error).name === "AbortError" && !timedOut) {
 				throw e;
 			}
