@@ -62,11 +62,13 @@ use windows::{
             FindWindowW,
             GetMessageW,
             IsIconic,
+            IsWindowVisible,
             MSG,
             PostMessageW,
             PostQuitMessage,
             RegisterClassW,
             SW_RESTORE,
+            SW_SHOW,
             SetForegroundWindow,
             ShowWindow,
             TranslateMessage,
@@ -299,6 +301,9 @@ fn activate_ncm_window() {
     let brought_to_front = unsafe {
         if IsIconic(ncm).as_bool() {
             let _ = ShowWindow(ncm, SW_RESTORE);
+        } else if !IsWindowVisible(ncm).as_bool() {
+            // 网易云最小化到系统托盘时会隐藏窗口，先显示再置前才能拉回桌面
+            let _ = ShowWindow(ncm, SW_SHOW);
         }
         SetForegroundWindow(ncm)
     };
