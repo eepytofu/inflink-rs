@@ -268,29 +268,32 @@ export abstract class BaseNcmAdapter
 				this.dispatchTimelineUpdateNow();
 			}
 
-			if (!isNewSong && !isCoverChanged) return;
+			if (!isNewSong && !isCoverChanged) {
+				// Avoid aborting an in-flight cover fetch; once it resolves it reads currentSong.
+				if (this.trackCover?.seq === this.trackSeq) {
+					this.dispatch("songChange", {
+						...currentSongInfo,
+						cover: this.trackCover.cover,
+					});
+				}
+				return;
+			}
 
 			const seq = this.trackSeq;
 			this.coverManager
 				.getCover(currentSongInfo, this.resolutionSetting)
 				.then((result) => {
-					// 按播放序号与封面 URL 认领：A→B→A 时旧封面不能贴到新播放上，
-					// 无 URL 时的同步微任务也不能覆盖同 tick 内随后到达的真实封面
-					if (
-						seq === this.trackSeq &&
-						normalizeCoverKey(result.songInfo.cover?.url) ===
-							normalizeCoverKey(this.currentSong?.cover?.url)
-					) {
-						this.trackCover = { seq, cover: result.cover };
-						this.internal.dispatch("cover", this.trackCover);
-					}
-
 					const currentSong = this.currentSong;
+					// Match by playback seq and normalized cover URL so A->B->A fetches
+					// or no-URL microtasks cannot overwrite a newer playback or cover.
 					if (
 						seq === this.trackSeq &&
 						currentSong &&
-						isSameSong(result.songInfo, currentSong)
+						normalizeCoverKey(result.songInfo.cover?.url) ===
+							normalizeCoverKey(currentSong.cover?.url)
 					) {
+						this.trackCover = { seq, cover: result.cover };
+						this.internal.dispatch("cover", this.trackCover);
 						this.dispatch("songChange", {
 							...currentSong,
 							cover: result.cover,
